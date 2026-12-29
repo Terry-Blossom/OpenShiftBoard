@@ -1,10 +1,10 @@
 # OpenShiftBoard 同期設計（将来拡張）
 
-このドキュメントは、OpenShiftBoard の MVP 後に追加するクラウド同期・バックアップ・複数端末対応の設計方針をまとめたものです。MVP ではネットワーク通信を行わず、Room ローカル DB と CSV 入出力（Android SAF）だけで完結します。
+このドキュメントは、OpenShiftBoard の MVP 後に追加するクラウド同期・バックアップ・複数端末対応の設計方針をまとめたものです。MVP ではネットワーク通信を行わず、Android は Room ローカル DB と CSV 入出力（SAF）、デスクトップ版はローカル JSON ファイルと CSV 入出力（ファイルダイアログ）だけで完結します。
 
 ## 1. 現状（MVP スコープ）
 
-- データは端末内の Room データベース（`openshiftboard.db`）にのみ保存する。
+- データは端末内のローカルストレージ（Android: Room データベース `openshiftboard.db` / デスクトップ: `%APPDATA%\OpenShiftBoard\data.json`）にのみ保存する。
 - 権限はインターネットアクセスを含まず、外部送信は一切行わない。
 - バックアップ／移行は設定画面の CSV エクスポート・インポートで手動実施する。
 - CSV 形式: `date,workplace,start,end,break_minutes,notes`（UTF-8、RFC 4180、エクスポートは BOM 付き CRLF）。
@@ -84,7 +84,7 @@ sync_envelope (JSON, gzip, AES-GCM)
 
 ## 8. 移行計画
 
-- M0（完了・本 MVP）: Room ローカル DB、CSV エクスポート／インポート、同期設計文書。
+- M0（完了・本 MVP）: Room ローカル DB（Android）／JSON ローカル保存（デスクトップ）、CSV エクスポート／インポート、同期設計文書。
 - M1: スキーマ v2 への Room マイグレーション（UUID・更新時刻・トゥームストーン追加）、暗号化 JSON スナップショットの書き出し／読み込み、CSV との相互変換テスト。
 - M2: SAF フォルダ選択によるファイル同期、WorkManager による定期同期、設定画面の同期 UI、失敗時のリトライと状態表示。
 - M3: WebDAV / 自前 API 対応、複数端末での競合テスト、差分同期の最適化。

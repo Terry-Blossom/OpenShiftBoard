@@ -21,4 +21,6 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "OpenShiftBoard"
+include(":shared")
 include(":app")
+include(":desktop")

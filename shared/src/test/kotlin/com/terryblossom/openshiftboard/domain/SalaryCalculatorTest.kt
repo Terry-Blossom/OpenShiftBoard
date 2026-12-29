@@ -1,12 +1,12 @@
 package com.terryblossom.openshiftboard.domain
 
-import com.terryblossom.openshiftboard.data.ShiftEntity
-import com.terryblossom.openshiftboard.data.WorkplaceEntity
+import com.terryblossom.openshiftboard.model.ShiftRecord
+import com.terryblossom.openshiftboard.model.WorkplaceRecord
 import org.junit.Assert.assertEquals
 import org.junit.Test
 
 class SalaryCalculatorTest {
-    private val cafe = WorkplaceEntity(
+    private val cafe = WorkplaceRecord(
         id = 1L,
         name = "カフェ",
         colorArgb = 0xFF2563EB.toInt(),
@@ -22,7 +22,7 @@ class SalaryCalculatorTest {
         breakMinutes: Int = 0,
         dateEpochDay: Long = 20_000L,
         workplaceId: Long = 1L,
-    ): ShiftEntity = ShiftEntity(
+    ): ShiftRecord = ShiftRecord(
         workplaceId = workplaceId,
         dateEpochDay = dateEpochDay,
         startMinute = requireNotNull(ShiftTime.parseClock(start)),
@@ -151,7 +151,7 @@ class SalaryCalculatorTest {
 
     @Test
     fun summarize_aggregatesMonthlyTotalsAndWorkplaceBreakdown() {
-        val konbini = WorkplaceEntity(
+        val konbini = WorkplaceRecord(
             id = 2L,
             name = "コンビニ",
             colorArgb = 0xFF0D9488.toInt(),

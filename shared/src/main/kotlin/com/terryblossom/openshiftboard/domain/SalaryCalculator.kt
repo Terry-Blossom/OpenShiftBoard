@@ -1,7 +1,7 @@
 package com.terryblossom.openshiftboard.domain
 
-import com.terryblossom.openshiftboard.data.ShiftEntity
-import com.terryblossom.openshiftboard.data.WorkplaceEntity
+import com.terryblossom.openshiftboard.model.ShiftLike
+import com.terryblossom.openshiftboard.model.WorkplaceLike
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -71,7 +71,7 @@ object SalaryCalculator {
         }
     }
 
-    fun calculateShift(shift: ShiftEntity, workplace: WorkplaceEntity): ShiftPay {
+    fun calculateShift(shift: ShiftLike, workplace: WorkplaceLike): ShiftPay {
         val endAbs = ShiftTime.endAbsoluteMinute(shift.startMinute, shift.endMinute)
         val span = max(0, endAbs - shift.startMinute)
         val workMinutes = (span - shift.breakMinutes).coerceIn(0, span)
@@ -95,8 +95,8 @@ object SalaryCalculator {
     }
 
     fun summarize(
-        shifts: List<ShiftEntity>,
-        workplaces: Map<Long, WorkplaceEntity>,
+        shifts: List<ShiftLike>,
+        workplaces: Map<Long, WorkplaceLike>,
     ): SalarySummary {
         var shiftCount = 0
         val workDays = mutableSetOf<Long>()

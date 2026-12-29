@@ -5,12 +5,6 @@ import kotlinx.coroutines.flow.Flow
 import java.time.LocalDate
 import java.util.Locale
 
-data class ImportResult(
-    val importedCount: Int,
-    val createdWorkplaces: Int,
-    val errors: List<CsvRowError>,
-)
-
 class ShiftRepository(private val db: AppDatabase) {
     private val workplaceDao = db.workplaceDao()
     private val shiftDao = db.shiftDao()

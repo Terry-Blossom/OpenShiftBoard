@@ -4,6 +4,7 @@ import androidx.room.Entity
 import androidx.room.ForeignKey
 import androidx.room.Index
 import androidx.room.PrimaryKey
+import com.terryblossom.openshiftboard.model.ShiftLike
 
 @Entity(
     tableName = "shifts",
@@ -19,10 +20,10 @@ import androidx.room.PrimaryKey
 )
 data class ShiftEntity(
     @PrimaryKey(autoGenerate = true) val id: Long = 0L,
-    val workplaceId: Long,
-    val dateEpochDay: Long,
-    val startMinute: Int,
-    val endMinute: Int,
-    val breakMinutes: Int = 0,
+    override val workplaceId: Long,
+    override val dateEpochDay: Long,
+    override val startMinute: Int,
+    override val endMinute: Int,
+    override val breakMinutes: Int = 0,
     val notes: String = "",
-)
+) : ShiftLike
