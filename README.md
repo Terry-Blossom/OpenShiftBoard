@@ -15,7 +15,7 @@
 - **シフト CRUD**: 日付クリックで追加／編集（同日に複数ある場合は選択ダイアログ）。職場・日付・開始／終了時刻（翌日跨ぎ対応）・休憩・メモを入力。保存前に実働時間と概算をリアルタイム表示。削除は確認ダイアログ付き。
 - **職場管理**: 職場名、カラーパレット、時給（円/時）、深夜割増率（%）、交通費（円/シフト）、給与締め日（1〜31日／末日）。職場削除時は関連シフトも削除（確認あり）。
 - **給与・統計**: 月別・職場別フィルタで、合計実働時間、深夜時間、基本給、深夜割増、交通費、概算合計、勤務日数、シフト件数、職場別内訳を表示。
-- **CSV エクスポート／インポート**: ファイルダイアログで任意の場所へ保存・読み込み。未登録の職場は自動作成し、不正行は行番号付きでスキップ報告。
+- **CSV エクスポート／インポート**: ファイルダイアログで任意の場所へ保存・読み込み。シフトボード Morphe パッチが出力する 14 列シフト CSV と勤務先 CSV（`shiftboard_workplaces_*.csv`）をヘッダーから自動判別して取り込める。シフトは未登録の職場を自動作成、勤務先は同名の既存職場を更新し、不正行は行番号付きでスキップ報告。
 - **ローカル保存**: JSON ファイル（`%APPDATA%\OpenShiftBoard\data.json`）。変更のたびに一時ファイル経由でアトミックに書き出します。
 - **設定画面**: 職場管理への導線、CSV 操作、データ保存先、MCP 接続情報、同期設計ドキュメントのビューア、アプリ情報。
 - **MCP サーバー**: stdio の JSON-RPC 2.0 で AI クライアントに 11 個のツール（職場・シフト・給与・CSV）を提供。
@@ -90,7 +90,7 @@ OpenShiftBoard.exe --mcp
 | `delete_shift` | シフトを削除 | `id`（必須） |
 | `get_salary_summary` | 給与を概算集計（職場別内訳含む） | `yearMonth`, `workplaceId` |
 | `export_csv` | 全シフトを CSV 出力（任意でファイル保存） | `path`（省略時は CSV 文字列を返す） |
-| `import_csv` | CSV を取り込み（未登録職場は自動作成） | `csv` または `path`（どちらか一方） |
+| `import_csv` | CSV を取り込み（6列／シフトボード14列シフト・勤務先CSVを自動判別） | `csv` または `path`（どちらか一方） |
 
 - 既定値: 職場の `baseHourlyRate` は 1200、`nightPremiumPercent` は 25、`transportAllowance` は 0、`payPeriodCloseDay` は 31、`color` はパレットから自動選択。シフトの `breakMinutes` は 0、`notes` は空文字。
 - `list_shifts` / `get_salary_summary` のフィルタ（`yearMonth`, `workplaceId`）を省略すると「絞り込まない」意味です。両方省略すると全期間・全職場を対象にします。
@@ -132,7 +132,27 @@ date,workplace,start,end,break_minutes,notes
 - エクスポートは UTF-8（BOM 付き）・CRLF。インポートは BOM 有無・CRLF/LF・ヘッダー有無に対応
 - 不正行はスキップし、行番号付きのエラーを結果ダイアログに表示します
 
-CSV 仕様は GUI・MCP ツール（`export_csv` / `import_csv`）で共通です（`:shared` の `ShiftCsv`）。
+CSV 仕様は GUI・MCP ツール（`export_csv` / `import_csv`）で共通です（`:shared` の `ShiftCsv` / `CsvImport`）。エクスポートは従来の 6 列のみ、インポートは次の 3 形式をヘッダーから自動判別します。詳細な仕様は [docs/shiftboard-sync.md](docs/shiftboard-sync.md) の「11. CSV インポート仕様」を参照してください。
+
+### シフトボード 14 列シフト CSV（インポート）
+
+```csv
+日付,開始,終了,休憩(分),深夜休憩(分),職場,グループ,シフト名,ステータス,日給,深夜手当,交通費,手当,メモ
+```
+
+- `シフト名` / `ステータス` / `メモ` は ` / ` で連結して notes に格納
+- 休憩の空欄は 0 分。職場が未登録なら既定値で自動作成
+- `グループ`・`深夜休憩(分)`・給与系の列は取り込まない
+
+### シフトボード勤務先 CSV（インポート）
+
+```csv
+shop_id,shop_name,base_hourly_rate,night_premium_percent,transport_allowance,pay_period_close_day,color_argb,group_name
+```
+
+- `shop_name`（別名 `workplace`, `name`）、`base_hourly_rate`（別名 `hourly_rate`）、`night_premium_percent`（別名 `night_rate_percent`）、`transport_allowance`、`pay_period_close_day`（別名 `close_day`、1〜31 にクランプ）、`color_argb`（別名 `color`、ARGB 整数または `#RRGGBB` / `#AARRGGBB`）
+- 大文字小文字無視・余剰列は無視。同名の既存職場は更新、未登録は作成
+- 空欄の列は更新時は既存値、新規作成時は既定値（時給 0 円・深夜割増 25%・交通費 0 円・締め日 31 日・パレット色）を維持
 
 ## 技術スタック
 
@@ -149,7 +169,7 @@ CSV 仕様は GUI・MCP ツール（`export_csv` / `import_csv`）で共通で�
 shared/src/main/kotlin/com/terryblossom/openshiftboard/
   model/     ShiftLike・WorkplaceLike インターフェース、ShiftRecord・WorkplaceRecord
   domain/    給与計算（SalaryCalculator）・時刻計算（ShiftTime）
-  data/      CSV コーデック（ShiftCsv）・カラーパレット・ImportResult
+  data/      CSV コーデック（ShiftCsv / CsvImport）・カラーパレット・ImportResult
   ui/        表示フォーマッタ（Formatters）
 shared/src/test/kotlin/...   共通ロジックの単体テスト
 
@@ -206,10 +226,11 @@ Windows では `gradlew.bat` を使用してください。
 - `shared`: `SalaryCalculatorTest`（13件）— 通常・深夜・翌日跨ぎ・休憩・端数丸め・交通費・月次集計・職場別内訳
 - `shared`: `ShiftTimeTest`（4件）— 時刻計算・表示フォーマット・パース
 - `shared`: `ShiftCsvTest`（11件）— エンコード／デコード、クォート・カンマ・改行・BOM・CRLF、ヘッダー有無、不正行の行番号報告、ラウンドトリップ
-- `desktop`: `DesktopRepositoryTest`（6件）— JSON 永続化・再読込・更新／削除・職場削除のカスケード・CSV インポート／エクスポート・破損ファイルの退避
-- `desktop`: `McpServerTest`（9件）— `initialize` のプロトコル交渉、通知・エラー応答、`tools/list` の11ツール定義、職場 CRUD、シフト CRUD・フィルタ・検証、職場削除カスケード、給与集計、CSV 入出力、stdio の改行区切り処理
+- `shared`: `CsvImportTest`（15件）— 6列シフト CSV の維持、シフトボード14列シフト CSV、勤務先 CSV、ヘッダー揺れ・別名・余剰列・空欄、カラー変換、不正行の行番号報告
+- `desktop`: `DesktopRepositoryTest`（9件）— JSON 永続化・再読込・更新／削除・職場削除のカスケード・CSV インポート／エクスポート・勤務先 CSV の作成／更新・破損ファイルの退避
+- `desktop`: `McpServerTest`（10件）— `initialize` のプロトコル交渉、通知・エラー応答、`tools/list` の11ツール定義、職場 CRUD、シフト CRUD・フィルタ・検証、職場削除カスケード、給与集計、CSV 入出力（勤務先 CSV を含む）、stdio の改行区切り処理
 - `desktop`: `McpCliTest`（2件）— `--mcp` / `--data-dir` 引数解析、`--data-dir` 指定時の MCP 実行と永続化
-- `desktop`: `DesktopAppUiTest`（3件）— 職場登録→シフト登録→カレンダー集計→給与・職場・設定画面（MCP 表示を含む）、シフト編集・削除・職場削除、不正入力時のバリデーション
+- `desktop`: `DesktopAppUiTest`（5件）— 職場登録→シフト登録→カレンダー集計→給与・職場・設定画面（MCP 表示を含む）、シフト編集・削除・職場削除、CSV インポート結果ダイアログ（シフト／勤務先）、不正入力時のバリデーション
 
 ## セキュリティ・プライバシー
 

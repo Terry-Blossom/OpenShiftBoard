@@ -40,6 +40,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import com.terryblossom.openshiftboard.data.CsvImportType
 import com.terryblossom.openshiftboard.data.ImportResult
 import com.terryblossom.openshiftboard.desktop.BuildInfo
 import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
@@ -133,7 +134,7 @@ fun SettingsScreen(
             SettingsCardRow(
                 icon = Icons.Filled.FileDownload,
                 title = "CSVインポート",
-                subtitle = "CSVファイルからシフトを読み込む",
+                subtitle = "CSVファイルからシフト・勤務先を読み込む",
                 onClick = {
                     val file = chooseCsvOpenFile()
                     if (file != null) {
@@ -311,21 +312,42 @@ fun SettingsScreen(
 }
 
 @Composable
-private fun ImportResultDialog(
+internal fun ImportResultDialog(
     result: ImportResult,
     onDismiss: () -> Unit,
 ) {
+    val isWorkplaceImport = result.importType == CsvImportType.WORKPLACES
+    val title = when {
+        isWorkplaceImport && result.errors.isEmpty() -> "勤務先CSVインポート完了"
+        isWorkplaceImport -> "勤務先CSVインポート完了（一部スキップ）"
+        result.errors.isEmpty() -> "インポート完了"
+        else -> "インポート完了（一部スキップ）"
+    }
     ModalOverlay(
-        title = if (result.errors.isEmpty()) "インポート完了" else "インポート完了（一部スキップ）",
+        title = title,
         onDismiss = onDismiss,
         maxWidth = 540.dp,
     ) {
-        Text("${result.importedCount}件のシフトを読み込みました。")
-        if (result.createdWorkplaces > 0) {
-            Text(
-                "未登録の職場を${result.createdWorkplaces}件作成しました。" +
-                    "時給・深夜割増率・交通費は職場管理から設定してください。",
-            )
+        Text(
+            text = "取り込み形式: ${result.format.label}",
+            style = MaterialTheme.typography.labelMedium,
+            color = MaterialTheme.colorScheme.primary,
+            fontWeight = FontWeight.Bold,
+        )
+        if (isWorkplaceImport) {
+            Text("作成した職場: ${result.createdWorkplaces}件")
+            Text("更新した職場: ${result.updatedWorkplaces}件")
+        } else {
+            Text("${result.importedCount}件のシフトを読み込みました。")
+            if (result.createdWorkplaces > 0) {
+                Text(
+                    "未登録の職場を${result.createdWorkplaces}件作成しました。" +
+                        "時給・深夜割増率・交通費は職場管理から設定してください。",
+                )
+            }
+            if (result.updatedWorkplaces > 0) {
+                Text("既存の職場を${result.updatedWorkplaces}件更新しました。")
+            }
         }
         if (result.errors.isNotEmpty()) {
             Text(

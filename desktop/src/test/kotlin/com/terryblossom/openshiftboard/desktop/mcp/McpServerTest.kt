@@ -659,6 +659,82 @@ class McpServerTest {
     }
 
     @Test
+    fun csvTools_importShiftboardShiftAndWorkplaceCsvReportCounts() {
+        val (server, repository) = newServer()
+        seedCafe(server)
+
+        val shiftCsv = listOf(
+            "日付,開始,終了,休憩(分),深夜休憩(分),職場,グループ,シフト名,ステータス,日給,深夜手当,交通費,手当,メモ",
+            "2026-12-30,09:00,17:00,60,0,カフェ,飲食,早番,確定,8500,0,500,0,通常シフト",
+            "2026-12-31,22:00,05:00,0,30,コンビニ,小売,夜勤,確定,0,0,0,0,夜勤メモ",
+        ).joinToString("\r\n")
+        val shifts = structured(server, 2, "import_csv", buildJsonObject { put("csv", shiftCsv) })
+        assertEquals("shifts", shifts["importType"]!!.jsonPrimitive.content)
+        assertEquals("shiftboard_shifts_14col", shifts["format"]!!.jsonPrimitive.content)
+        assertEquals(2, shifts["importedCount"]!!.jsonPrimitive.int)
+        assertEquals(1, shifts["createdWorkplaces"]!!.jsonPrimitive.int)
+        assertEquals(0, shifts["updatedWorkplaces"]!!.jsonPrimitive.int)
+        assertEquals(0, shifts["errors"]!!.jsonArray.size)
+        assertEquals(2, repository.data.value.shifts.size)
+        assertTrue(repository.data.value.workplaces.any { it.name == "コンビニ" })
+        assertEquals("早番 / 確定 / 通常シフト", repository.data.value.shifts.first().notes)
+
+        val workplaceCsv = listOf(
+            "shop_id,shop_name,base_hourly_rate,night_premium_percent,transport_allowance,pay_period_close_day,color_argb,group_name",
+            "1,カフェ,1350,30,,20,#EF4444,飲食",
+            "2,書店,1100,25,200,31,#0D9488,書籍",
+            "3,コンビニ,1500,,0,,#2563EB,小売",
+            "4,,1200,25,0,31,#2563EB,飲食",
+        ).joinToString("\r\n")
+        val workplaces = structured(server, 3, "import_csv", buildJsonObject { put("csv", workplaceCsv) })
+        assertEquals("workplaces", workplaces["importType"]!!.jsonPrimitive.content)
+        assertEquals("shiftboard_workplaces", workplaces["format"]!!.jsonPrimitive.content)
+        assertEquals(0, workplaces["importedCount"]!!.jsonPrimitive.int)
+        assertEquals(1, workplaces["createdWorkplaces"]!!.jsonPrimitive.int)
+        assertEquals(2, workplaces["updatedWorkplaces"]!!.jsonPrimitive.int)
+        val errors = workplaces["errors"]!!.jsonArray
+        assertEquals(1, errors.size)
+        assertEquals(5, errors.single().jsonObject["line"]!!.jsonPrimitive.int)
+        assertTrue(errors.single().jsonObject["message"]!!.jsonPrimitive.content.contains("職場名"))
+
+        val listed = structured(server, 4, "list_workplaces")
+        val workplacesJson = listed["workplaces"]!!.jsonArray.map { it.jsonObject }
+        assertEquals(3, workplacesJson.size)
+        val cafe = workplacesJson.first { it["name"]!!.jsonPrimitive.content == "カフェ" }
+        assertEquals(1350, cafe["baseHourlyRate"]!!.jsonPrimitive.int)
+        assertEquals(30, cafe["nightPremiumPercent"]!!.jsonPrimitive.int)
+        // 勤務先 CSV の空欄は既存値（seedCafe の交通費 500）を維持する
+        assertEquals(500, cafe["transportAllowance"]!!.jsonPrimitive.int)
+        assertEquals(20, cafe["payPeriodCloseDay"]!!.jsonPrimitive.int)
+        assertEquals("#EF4444", cafe["color"]!!.jsonPrimitive.content)
+        val konbini = workplacesJson.first { it["name"]!!.jsonPrimitive.content == "コンビニ" }
+        assertEquals(1500, konbini["baseHourlyRate"]!!.jsonPrimitive.int)
+        assertEquals(25, konbini["nightPremiumPercent"]!!.jsonPrimitive.int)
+        assertEquals(31, konbini["payPeriodCloseDay"]!!.jsonPrimitive.int)
+        assertEquals("#2563EB", konbini["color"]!!.jsonPrimitive.content)
+        assertEquals(2, repository.data.value.shifts.size)
+
+        val path = tempFolder.root.toPath().resolve("shiftboard_workplaces_20261231.csv")
+        Files.writeString(path, workplaceCsv, Charsets.UTF_8)
+        val fromFile = structured(server, 5, "import_csv", buildJsonObject { put("path", path.toString()) })
+        assertEquals("workplaces", fromFile["importType"]!!.jsonPrimitive.content)
+        assertEquals(0, fromFile["createdWorkplaces"]!!.jsonPrimitive.int)
+        assertEquals(3, fromFile["updatedWorkplaces"]!!.jsonPrimitive.int)
+        assertEquals(1, fromFile["errors"]!!.jsonArray.size)
+
+        val legacyCsv = listOf(
+            "date,workplace,start,end,break_minutes,notes",
+            "2027-01-01,書店,10:00,18:00,45,レガシー",
+        ).joinToString("\r\n")
+        val legacy = structured(server, 6, "import_csv", buildJsonObject { put("csv", legacyCsv) })
+        assertEquals("shifts", legacy["importType"]!!.jsonPrimitive.content)
+        assertEquals("shift_legacy_6col", legacy["format"]!!.jsonPrimitive.content)
+        assertEquals(1, legacy["importedCount"]!!.jsonPrimitive.int)
+        assertEquals(0, legacy["createdWorkplaces"]!!.jsonPrimitive.int)
+        assertEquals(3, repository.data.value.shifts.size)
+    }
+
+    @Test
     fun serve_readsNewlineDelimitedMessagesAndWritesSingleLineResponses() {
         val (server, _) = newServer()
         val requests = listOf(

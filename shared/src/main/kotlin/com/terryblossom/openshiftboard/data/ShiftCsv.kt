@@ -57,8 +57,9 @@ object ShiftCsv {
         return sb.toString()
     }
 
-    fun parse(csv: String): CsvParseResult {
-        val tokenized = tokenize(csv)
+    fun parse(csv: String): CsvParseResult = parseTokenized(tokenize(csv))
+
+    internal fun parseTokenized(tokenized: Tokenized): CsvParseResult {
         val errors = tokenized.errors.toMutableList()
         val rows = mutableListOf<CsvShiftRow>()
         var headerChecked = false
@@ -144,11 +145,11 @@ object ShiftCsv {
         return fields.map { it.trim().lowercase(Locale.ROOT) } == HEADER_FIELDS
     }
 
-    private data class RawRecord(val line: Int, val fields: List<String>)
+    internal data class RawRecord(val line: Int, val fields: List<String>)
 
-    private data class Tokenized(val records: List<RawRecord>, val errors: List<CsvRowError>)
+    internal data class Tokenized(val records: List<RawRecord>, val errors: List<CsvRowError>)
 
-    private fun tokenize(csv: String): Tokenized {
+    internal fun tokenize(csv: String): Tokenized {
         val text = if (csv.startsWith("\uFEFF")) csv.substring(1) else csv
         val records = mutableListOf<RawRecord>()
         val errors = mutableListOf<CsvRowError>()

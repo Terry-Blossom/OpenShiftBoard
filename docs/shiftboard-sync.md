@@ -7,7 +7,7 @@
 - データはローカルストレージの `%APPDATA%\OpenShiftBoard\data.json`（環境変数 `OPENSHIFTBOARD_DATA_DIR` / `--data-dir` で変更可）にのみ保存する。
 - 外部送信は一切行わない。MCP サーバーも stdio のみで通信し、ネットワークポートを開かない。
 - バックアップ／移行は設定画面または MCP ツールの CSV エクスポート・インポートで手動実施する。
-- CSV 形式: `date,workplace,start,end,break_minutes,notes`（UTF-8、RFC 4180、エクスポートは BOM 付き CRLF）。
+- CSV 形式: エクスポートは従来の 6 列 `date,workplace,start,end,break_minutes,notes`（UTF-8、RFC 4180、BOM 付き CRLF）。インポートはこれに加えて、シフトボード Morphe パッチが出力する 14 列シフト CSV と勤務先 CSV（`shiftboard_workplaces_*.csv`）をヘッダーから自動判別して受け付ける（詳細は「11. CSV インポート仕様」）。
 - 同期は未実装。この文書は将来の設計であり、現時点で同期機能は存在しない。
 
 ## 2. 設計原則
@@ -100,3 +100,62 @@ sync_envelope (JSON, gzip, AES-GCM)
 
 - リアルタイム共同編集、ユーザー間でのシフト共有、給与の自動計算確定、勤務先システムとの API 連携。
 - クラウドベンダー固有の SDK 依存（ファイル同期で代替可能な範囲を優先する）。
+
+## 11. CSV インポート仕様（シフトボードパッチ連携）
+
+シフトボード Morphe パッチ（`shiftboard-morphe-patches` の `ShiftboardCsvExportPatch.java`）は、設定画面から次の 2 種類の CSV を `Downloads/ShiftBoard/` に書き出す。OpenShiftBoard は GUI の「設定 → CSVインポート」、MCP の `import_csv`、`DesktopRepository.importCsv` のすべてで同じ自動判別パーサー（`:shared` の `CsvImport`）を使う。
+
+### 11.1 形式の自動判別
+
+- 先頭の非空レコードをヘッダーとみなし、セルを NFKC 正規化・前後空白除去・小文字化・空白の `_` 置換したうえで照合する（大文字小文字、全角半角、前後空白の揺れを吸収）。
+- 1. 従来の 6 列シフト CSV（`date,workplace,start,end,break_minutes,notes`。ヘッダー省略可）→ 従来どおり `ShiftCsv` でパース。エンコード／デコード仕様は変更しない。
+- 2. 14 列シフト CSV（下記 11.2 のヘッダー。列順の入れ替え・余剰列・英語別名も可）→ シフトとして取り込み。
+- 3. 勤務先 CSV（下記 11.3 のヘッダー。`shop_name` または `workplace` / `name` 系の列を含む）→ 職場として取り込み。
+- どれにも一致しない場合は従来の 6 列シフト CSV として扱い、行ごとに列数・値のエラーを返す。
+
+### 11.2 シフトボード 14 列シフト CSV
+
+パッチが出力するヘッダー:
+
+```csv
+日付,開始,終了,休憩(分),深夜休憩(分),職場,グループ,シフト名,ステータス,日給,深夜手当,交通費,手当,メモ
+```
+
+- `日付`: `yyyy-MM-dd`（必須）
+- `開始` / `終了`: `HH:mm`（必須。`終了 < 開始` は翌日跨ぎ、同一時刻は不正）
+- `休憩(分)`: 0 以上の整数（空欄は 0 分）。シフト時間以上は不正。`深夜休憩(分)` は取り込まない
+- `職場`: 職場名（必須）。大文字小文字を区別せず既存職場と照合し、未登録なら既定値（時給 0 円、深夜割増 25%、交通費 0 円、締め日 31 日、カラーはパレット順）で自動作成
+- `シフト名` / `ステータス` / `メモ`: 空でない値を ` / ` で連結してシフトのメモ（`notes`）に格納する（例: `早番 / 確定 / 通常シフト`）
+- `グループ` / `日給` / `深夜手当` / `交通費` / `手当` およびその他の余剰列は取り込まない（給与は職場設定から再計算）
+- ヘッダーの英語別名: `date` / `start` / `end` / `break_minutes` / `workplace` / `shift_name` / `status` / `notes`
+- 取り込みは 1 行につき 1 シフトの追記（並べ替えや重複排除は行わない）
+- 不正行はスキップし、行番号（ヘッダーを 1 行目とする）と理由を errors に返す
+
+### 11.3 シフトボード勤務先 CSV（`shiftboard_workplaces_*.csv`）
+
+パッチが出力するヘッダー:
+
+```csv
+shop_id,shop_name,base_hourly_rate,night_premium_percent,transport_allowance,pay_period_close_day,color_argb,group_name
+```
+
+| 項目 | 標準列 | 別名（大文字小文字無視） | 内容 |
+| --- | --- | --- | --- |
+| 職場名（必須） | `shop_name` | `workplace`, `name` | 空欄の行はエラー。既存同名（大文字小文字無視）は更新、未登録は作成 |
+| 基本時給 | `base_hourly_rate` | `hourly_rate` | 0 以上の整数 |
+| 深夜割増率（%） | `night_premium_percent` | `night_rate_percent` | 0〜100 の整数 |
+| 交通費 | `transport_allowance` | — | 0 以上の整数 |
+| 締め日 | `pay_period_close_day` | `close_day` | 整数。1〜31 の範囲にクランプ（0 以下は 1、32 以上は 31） |
+| カラー | `color_argb` | `color` | ARGB 整数（負数・符号なし 32bit 可）、`#RRGGBB`、`#AARRGGBB`、英字を含む 6/8 桁 16 進、`0x` 接頭辞付き 16 進 |
+
+- `shop_id`, `group_name` などの余剰列はエラーにせず無視する
+- 数値列・カラー列が空欄の場合は、更新時は既存値を維持し、新規作成時は既定値（基本時給 0 円、深夜割増 25%、交通費 0 円、締め日 31 日、カラーはパレット順）を使う
+- 数値として読めない値・範囲外の値（締め日のクランプを除く）・不正なカラーはその行をスキップし、行番号付きで errors に返す
+- 既存職場と同名の行は、値が同じ場合も「更新した職場数」に含める
+- 勤務先 CSV の取り込みは職場の作成・更新のみで、シフトには触れない
+
+### 11.4 結果の返却・表示
+
+- `ImportResult`: `importedCount`（取り込んだシフト数）、`createdWorkplaces`（作成した職場数）、`updatedWorkplaces`（更新した職場数）、`errors`（行番号と理由）、`format`（自動判別された形式）
+- MCP `import_csv` の応答: `importType`（`shifts` / `workplaces`）、`format`（`shift_legacy_6col` / `shiftboard_shifts_14col` / `shiftboard_workplaces`）、`importedCount`、`createdWorkplaces`、`updatedWorkplaces`、`errors`
+- GUI の結果ダイアログ: 取り込み形式、シフト数または作成／更新した職場数、スキップした行と理由を表示する

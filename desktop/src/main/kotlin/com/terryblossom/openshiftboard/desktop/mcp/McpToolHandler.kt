@@ -279,8 +279,11 @@ class McpToolHandler(private val repository: DesktopRepository) {
         val text = if (csvText != null) csvText else readCsvFile(pathText ?: "")
         val result = repository.importCsv(text)
         return buildJsonObject {
+            put("importType", result.importType.name.lowercase(Locale.ROOT))
+            put("format", result.format.id)
             put("importedCount", result.importedCount)
             put("createdWorkplaces", result.createdWorkplaces)
+            put("updatedWorkplaces", result.updatedWorkplaces)
             putJsonArray("errors") {
                 result.errors.forEach { rowError ->
                     add(

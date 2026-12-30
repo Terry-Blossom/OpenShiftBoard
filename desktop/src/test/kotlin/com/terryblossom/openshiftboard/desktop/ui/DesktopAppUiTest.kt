@@ -10,6 +10,9 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextClearance
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.runDesktopComposeUiTest
+import com.terryblossom.openshiftboard.data.CsvFormat
+import com.terryblossom.openshiftboard.data.CsvRowError
+import com.terryblossom.openshiftboard.data.ImportResult
 import com.terryblossom.openshiftboard.data.Palette
 import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
 import com.terryblossom.openshiftboard.model.ShiftRecord
@@ -160,6 +163,55 @@ class DesktopAppUiTest {
         waitForIdle()
         assertTrue(repository.data.value.workplaces.isEmpty())
         onNodeWithText("職場がまだありません").assertExists()
+    }
+
+    @Test
+    fun importResultDialog_showsWorkplaceSummaryAndErrors() = runDesktopComposeUiTest(width = 900, height = 700) {
+        setContent {
+            OpenShiftBoardTheme(darkTheme = false) {
+                ImportResultDialog(
+                    result = ImportResult(
+                        importedCount = 0,
+                        createdWorkplaces = 2,
+                        errors = listOf(CsvRowError(5, "職場名が空です")),
+                        updatedWorkplaces = 1,
+                        format = CsvFormat.SHIFTBOARD_WORKPLACES,
+                    ),
+                    onDismiss = {},
+                )
+            }
+        }
+        waitForIdle()
+
+        onNodeWithText("勤務先CSVインポート完了（一部スキップ）").assertExists()
+        onNodeWithText("取り込み形式: シフトボード 勤務先CSV").assertExists()
+        onNodeWithText("作成した職場: 2件").assertExists()
+        onNodeWithText("更新した職場: 1件").assertExists()
+        onNodeWithText("スキップした行: 1件").assertExists()
+        onNodeWithText("5行目: 職場名が空です").assertExists()
+    }
+
+    @Test
+    fun importResultDialog_showsShiftSummaryAndCreatedWorkplaces() = runDesktopComposeUiTest(width = 900, height = 700) {
+        setContent {
+            OpenShiftBoardTheme(darkTheme = false) {
+                ImportResultDialog(
+                    result = ImportResult(
+                        importedCount = 3,
+                        createdWorkplaces = 1,
+                        errors = emptyList(),
+                        format = CsvFormat.SHIFTBOARD_SHIFTS_14COL,
+                    ),
+                    onDismiss = {},
+                )
+            }
+        }
+        waitForIdle()
+
+        onNodeWithText("インポート完了").assertExists()
+        onNodeWithText("取り込み形式: シフトボード シフトCSV（14列）").assertExists()
+        onNodeWithText("3件のシフトを読み込みました。").assertExists()
+        onNodeWithText("未登録の職場を1件作成しました。時給・深夜割増率・交通費は職場管理から設定してください。").assertExists()
     }
 
     @Test

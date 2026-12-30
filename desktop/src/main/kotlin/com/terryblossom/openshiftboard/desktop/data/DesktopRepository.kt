@@ -1,8 +1,10 @@
 package com.terryblossom.openshiftboard.desktop.data
 
+import com.terryblossom.openshiftboard.data.CsvImport
 import com.terryblossom.openshiftboard.data.CsvShiftRow
 import com.terryblossom.openshiftboard.data.ImportResult
 import com.terryblossom.openshiftboard.data.Palette
+import com.terryblossom.openshiftboard.data.ParsedCsvImport
 import com.terryblossom.openshiftboard.data.ShiftCsv
 import com.terryblossom.openshiftboard.model.ShiftRecord
 import com.terryblossom.openshiftboard.model.WorkplaceRecord
@@ -163,12 +165,23 @@ class DesktopRepository(private val file: Path) {
         return ShiftCsv.encode(rows, withBom = true)
     }
 
+    /**
+     * CSV を自動判別して取り込む。
+     * - シフト CSV（従来 6 列 / シフトボード 14 列）: シフトを追加し、未登録の職場は自動作成する
+     * - 勤務先 CSV（shiftboard_workplaces_*.csv）: 同名の既存職場は設定を更新し、なければ作成する
+     */
     fun importCsv(text: String): ImportResult {
-        val parsed = ShiftCsv.parse(text)
+        return when (val parsed = CsvImport.parse(text)) {
+            is ParsedCsvImport.Shifts -> importShifts(parsed)
+            is ParsedCsvImport.Workplaces -> importWorkplaces(parsed)
+        }
+    }
+
+    private fun importShifts(parsed: ParsedCsvImport.Shifts): ImportResult {
         val current = _data.value
         val workplaces = current.workplaces.toMutableList()
         val shifts = current.shifts.toMutableList()
-        val workplacesByName = workplaces.associateBy { it.name.lowercase(Locale.ROOT) }.toMutableMap()
+        val workplacesByName = workplaces.associateBy { workplaceKey(it.name) }.toMutableMap()
 
         var nextWorkplaceId = (workplaces.maxOfOrNull { it.id } ?: 0L) + 1L
         var nextShiftId = (shifts.maxOfOrNull { it.id } ?: 0L) + 1L
@@ -176,7 +189,7 @@ class DesktopRepository(private val file: Path) {
         var createdWorkplaces = 0
 
         for (row in parsed.rows) {
-            val key = row.workplaceName.lowercase(Locale.ROOT)
+            val key = workplaceKey(row.workplaceName)
             val workplace = workplacesByName[key] ?: run {
                 val nextOrder = workplaces.size
                 val created = WorkplaceRecord(
@@ -217,8 +230,72 @@ class DesktopRepository(private val file: Path) {
             importedCount = importedCount,
             createdWorkplaces = createdWorkplaces,
             errors = parsed.errors,
+            updatedWorkplaces = 0,
+            format = parsed.format,
         )
     }
+
+    private fun importWorkplaces(parsed: ParsedCsvImport.Workplaces): ImportResult {
+        val current = _data.value
+        val workplaces = current.workplaces.toMutableList()
+        val workplacesByName = workplaces.associateBy { workplaceKey(it.name) }.toMutableMap()
+
+        var nextWorkplaceId = (workplaces.maxOfOrNull { it.id } ?: 0L) + 1L
+        var createdCount = 0
+        var updatedCount = 0
+        var changed = false
+
+        for (row in parsed.rows) {
+            val key = workplaceKey(row.workplaceName)
+            val existing = workplacesByName[key]
+            if (existing != null) {
+                // 空欄の列は既存値を維持する
+                val merged = existing.copy(
+                    baseHourlyRate = row.baseHourlyRate ?: existing.baseHourlyRate,
+                    nightPremiumPercent = row.nightPremiumPercent ?: existing.nightPremiumPercent,
+                    transportAllowance = row.transportAllowance ?: existing.transportAllowance,
+                    payPeriodCloseDay = row.payPeriodCloseDay ?: existing.payPeriodCloseDay,
+                    colorArgb = row.colorArgb ?: existing.colorArgb,
+                )
+                if (merged != existing) {
+                    workplaces[workplaces.indexOfFirst { it.id == existing.id }] = merged
+                    workplacesByName[key] = merged
+                    changed = true
+                }
+                updatedCount++
+            } else {
+                val nextOrder = workplaces.size
+                val created = WorkplaceRecord(
+                    id = nextWorkplaceId++,
+                    name = row.workplaceName,
+                    colorArgb = row.colorArgb ?: Palette.placeColors[nextOrder % Palette.placeColors.size],
+                    baseHourlyRate = row.baseHourlyRate ?: 0,
+                    nightPremiumPercent = row.nightPremiumPercent ?: 25,
+                    transportAllowance = row.transportAllowance ?: 0,
+                    payPeriodCloseDay = row.payPeriodCloseDay ?: 31,
+                    sortOrder = nextOrder,
+                )
+                workplaces.add(created)
+                workplacesByName[key] = created
+                createdCount++
+                changed = true
+            }
+        }
+
+        if (changed) {
+            commit(current.copy(workplaces = workplaces.toList()))
+        }
+
+        return ImportResult(
+            importedCount = 0,
+            createdWorkplaces = createdCount,
+            errors = parsed.errors,
+            updatedWorkplaces = updatedCount,
+            format = parsed.format,
+        )
+    }
+
+    private fun workplaceKey(name: String): String = name.trim().lowercase(Locale.ROOT)
 
     private fun commit(newData: DesktopData) {
         persist(newData)

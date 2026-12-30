@@ -148,8 +148,12 @@ object McpToolSchemas {
         add(
             tool(
                 name = "import_csv",
-                description = "CSV を読み込んでシフトを追加します。未登録の職場は自動作成され、不正な行は行番号付きの errors として返ります。" +
-                    "csv または path のどちらか一方を指定してください。",
+                description = "CSV を読み込んでシフトまたは勤務先を取り込みます。ヘッダーから形式を自動判別し、対応するのは " +
+                    "(1) 従来の6列シフトCSV（date,workplace,start,end,break_minutes,notes）、" +
+                    "(2) シフトボード14列シフトCSV（日付,開始,終了,休憩(分),深夜休憩(分),職場,グループ,シフト名,ステータス,日給,深夜手当,交通費,手当,メモ）、" +
+                    "(3) シフトボード勤務先CSV（shiftboard_workplaces_*.csv: shop_name,base_hourly_rate,night_premium_percent,transport_allowance,pay_period_close_day,color_argb など）。" +
+                    "シフトCSVでは未登録の職場を自動作成し、勤務先CSVでは同名の既存職場を更新します（空欄の列は既存値・既定値を維持）。" +
+                    "不正な行は行番号付きの errors として返ります。csv または path のどちらか一方を指定してください。",
                 properties = buildJsonObject {
                     put("csv", stringProperty("CSV 文字列"))
                     put("path", stringProperty("CSV ファイルのパス（UTF-8）"))
