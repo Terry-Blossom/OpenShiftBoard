@@ -24,9 +24,11 @@ object DesktopPaths {
     private const val DATA_DIR_PROPERTY = "openshiftboard.dataDir"
     private const val DATA_DIR_ENV = "OPENSHIFTBOARD_DATA_DIR"
 
-    fun defaultDataFile(): Path {
-        val override = System.getProperty(DATA_DIR_PROPERTY) ?: System.getenv(DATA_DIR_ENV)
-        if (!override.isNullOrBlank()) {
+    fun defaultDataFile(dataDirOverride: String? = null): Path {
+        val override = dataDirOverride?.takeIf { it.isNotBlank() }
+            ?: System.getProperty(DATA_DIR_PROPERTY)?.takeIf { it.isNotBlank() }
+            ?: System.getenv(DATA_DIR_ENV)?.takeIf { it.isNotBlank() }
+        if (override != null) {
             return Paths.get(override, "data.json")
         }
         val appData = System.getenv("APPDATA")

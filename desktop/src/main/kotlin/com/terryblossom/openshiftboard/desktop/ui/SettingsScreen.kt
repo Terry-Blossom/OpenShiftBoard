@@ -41,6 +41,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.terryblossom.openshiftboard.data.ImportResult
+import com.terryblossom.openshiftboard.desktop.BuildInfo
 import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
@@ -195,6 +196,53 @@ fun SettingsScreen(
             }
 
             Spacer(Modifier.height(20.dp))
+            SectionTitle("AI連携（MCP）")
+            Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Column(Modifier.padding(16.dp)) {
+                    Text("MCP サーバー（stdio）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "AI クライアントから stdio 経由で職場・シフト・給与・CSV を操作できます。GUI と同じデータファイルを使用します。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "起動コマンド",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    Text(
+                        text = "OpenShiftBoard.exe --mcp",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    )
+                    Spacer(Modifier.height(4.dp))
+                    Text(
+                        text = "データフォルダを明示する場合",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                    val dataDirText = repository.dataFilePath.parent?.toString() ?: repository.dataFilePath.toString()
+                    Text(
+                        text = "OpenShiftBoard.exe --mcp --data-dir \"$dataDirText\"",
+                        style = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
+                    )
+                    Spacer(Modifier.height(8.dp))
+                    Text(
+                        text = "ツール: list_workplaces / create_workplace / update_workplace / delete_workplace / " +
+                            "list_shifts / create_shift / update_shift / delete_shift / get_salary_summary / export_csv / import_csv",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            }
+
+            Spacer(Modifier.height(20.dp))
             SectionTitle("同期")
             SettingsCardRow(
                 icon = Icons.Filled.Sync,
@@ -220,7 +268,7 @@ fun SettingsScreen(
                             modifier = Modifier.weight(1f),
                         )
                         Text(
-                            text = "v0.1.0",
+                            text = "v${BuildInfo.VERSION}",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )

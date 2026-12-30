@@ -34,8 +34,8 @@ compose.desktop {
         nativeDistributions {
             targetFormats(TargetFormat.Msi)
             packageName = "OpenShiftBoard"
-            packageVersion = "0.1.0"
-            description = "OpenShiftBoard desktop shift manager"
+            packageVersion = "0.2.0"
+            description = "OpenShiftBoard desktop shift manager (with MCP server)"
             vendor = "Terry Blossom"
             windows {
                 menuGroup = "OpenShiftBoard"

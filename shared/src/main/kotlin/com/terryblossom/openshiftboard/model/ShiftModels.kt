@@ -2,7 +2,7 @@ package com.terryblossom.openshiftboard.model
 
 /**
  * 給与計算に必要なシフトの共通ビュー。
- * Android の Room エンティティとデスクトップのデータクラスの双方が実装する。
+ * デスクトップ版のデータクラス（ShiftRecord）などが実装する。
  */
 interface ShiftLike {
     val workplaceId: Long

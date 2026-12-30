@@ -1,23 +1,24 @@
 # OpenShiftBoard
 
-シフトボード系アプリの操作性・機能感を踏襲した、オープンソース（MIT License）のシフト管理アプリです。オフライン完結で、シフト管理・職場管理・給与概算・CSV 入出力を備えています。
+シフトボード系アプリの操作性・機能感を踏襲した、オープンソース（MIT License）のデスクトップ向けシフト管理アプリです。オフライン完結で、シフト管理・職場管理・給与概算・CSV 入出力を備えています。
 
-- **Android 版**: Jetpack Compose + Room のモバイルアプリ
 - **デスクトップ版（Windows / macOS / Linux）**: Compose Multiplatform Desktop の PC アプリ
+- **MCP サーバー（stdio）**: `OpenShiftBoard.exe --mcp` で起動し、AI クライアントから職場・シフト・給与・CSV を操作
 
-給与計算・時刻計算・CSV コーデック・データモデルは Kotlin/JVM の共通モジュール `:shared` に集約し、Android 版とデスクトップ版の双方から再利用しています。
+給与計算・時刻計算・CSV コーデック・データモデルは Kotlin/JVM 共通モジュール `:shared` に集約しています。
 
-> このリポジトリは MVP（v0.1.0）です。クラウド同期は未実装で、将来設計を [docs/shiftboard-sync.md](docs/shiftboard-sync.md) にまとめています。
+> このリポジトリは MVP（v0.2.0）です。クラウド同期は未実装で、将来設計を [docs/shiftboard-sync.md](docs/shiftboard-sync.md) にまとめています。
 
 ## 主な機能
 
 - **月間カレンダー**: 月移動・「今月」ボタン、日〜土の月間グリッド、職場カラー付きのシフトバッジ、今日のハイライト、月間合計（実働時間・概算）。
-- **シフト CRUD**: 日付タップで追加／編集（同日に複数ある場合は選択ダイアログ）。職場・日付・開始／終了時刻（翌日跨ぎ対応）・休憩・メモを入力。保存前に実働時間と概算をリアルタイム表示。削除は確認ダイアログ付き。
+- **シフト CRUD**: 日付クリックで追加／編集（同日に複数ある場合は選択ダイアログ）。職場・日付・開始／終了時刻（翌日跨ぎ対応）・休憩・メモを入力。保存前に実働時間と概算をリアルタイム表示。削除は確認ダイアログ付き。
 - **職場管理**: 職場名、カラーパレット、時給（円/時）、深夜割増率（%）、交通費（円/シフト）、給与締め日（1〜31日／末日）。職場削除時は関連シフトも削除（確認あり）。
 - **給与・統計**: 月別・職場別フィルタで、合計実働時間、深夜時間、基本給、深夜割増、交通費、概算合計、勤務日数、シフト件数、職場別内訳を表示。
-- **CSV エクスポート／インポート**: Android は SAF、デスクトップはファイルダイアログで任意の場所へ保存・読み込み。未登録の職場は自動作成し、不正行は行番号付きでスキップ報告。
-- **ローカル保存**: Android は Room DB、デスクトップは JSON ファイル（`%APPDATA%\OpenShiftBoard\data.json`）。デスクトップ版は変更のたびに一時ファイル経由でアトミックに書き出します。
-- **設定画面**: 職場管理への導線、CSV 操作、同期設計ドキュメントのアプリ内ビューア、アプリ情報。
+- **CSV エクスポート／インポート**: ファイルダイアログで任意の場所へ保存・読み込み。未登録の職場は自動作成し、不正行は行番号付きでスキップ報告。
+- **ローカル保存**: JSON ファイル（`%APPDATA%\OpenShiftBoard\data.json`）。変更のたびに一時ファイル経由でアトミックに書き出します。
+- **設定画面**: 職場管理への導線、CSV 操作、データ保存先、MCP 接続情報、同期設計ドキュメントのビューア、アプリ情報。
+- **MCP サーバー**: stdio の JSON-RPC 2.0 で AI クライアントに 11 個のツール（職場・シフト・給与・CSV）を提供。
 
 ## 画面（デスクトップ版）
 
@@ -30,7 +31,70 @@
 | カレンダー | 月間グリッド・シフトバッジ・月間サマリ・シフト追加／編集ダイアログ |
 | 給与 | 月別概算合計・内訳・職場別内訳・職場フィルタ |
 | 職場 | 職場一覧・追加／編集／削除 |
-| 設定 | CSV エクスポート／インポート、データ保存先、同期設計、アプリ情報 |
+| 設定 | CSV エクスポート／インポート、データ保存先、MCP 接続情報、同期設計、アプリ情報 |
+
+## MCP サーバー（AI 連携）
+
+デスクトップ版には、AI クライアント（MCP 対応のチャット・エージェント等）から OpenShiftBoard のデータを操作するための **stdio MCP サーバー** が組み込まれています。GUI を起動せずに `--mcp` オプションで起動し、GUI と同じ `data.json` を読み書きします。
+
+```text
+OpenShiftBoard.exe --mcp
+```
+
+- 通信: stdio（1 行 1 メッセージの JSON-RPC 2.0）。MCP プロトコル `2024-11-05` / `2025-03-26` / `2025-06-18` に対応（`initialize` / `notifications/initialized` / `ping` / `tools/list` / `tools/call`）。
+- stdout は JSON-RPC の応答専用です。警告などのログは stderr に出力します。
+- 保存先は GUI と同じです。`--data-dir <dir>`、環境変数 `OPENSHIFTBOARD_DATA_DIR`、JVM プロパティ `-Dopenshiftboard.dataDir=<dir>` で変更できます。
+- 変更は既存の `DesktopRepository` を通じて即時・アトミックに `data.json` へ書き込まれ、GUI と同じ入力検証（日付・時刻・休憩・職場の必須／範囲チェック）を行います。
+
+### 接続設定例（MCP クライアントの `mcpServers` 設定）
+
+配布版の `OpenShiftBoard.exe` の絶対パスを指定します。
+
+```json
+{
+  "mcpServers": {
+    "openshiftboard": {
+      "command": "C:\\path\\to\\OpenShiftBoard\\OpenShiftBoard.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+データフォルダを明示する場合:
+
+```json
+{
+  "mcpServers": {
+    "openshiftboard": {
+      "command": "C:\\path\\to\\OpenShiftBoard\\OpenShiftBoard.exe",
+      "args": ["--mcp", "--data-dir", "C:\\Users\\<user>\\AppData\\Roaming\\OpenShiftBoard"]
+    }
+  }
+}
+```
+
+環境変数 `OPENSHIFTBOARD_DATA_DIR` で指定しても同じです。開発時は `./gradlew :desktop:run --args="--mcp"` でも起動できます（実運用の MCP クライアントからは Gradle ではなく exe を直接起動してください。Gradle のログが stdout を汚すためです）。
+
+### ツール一覧
+
+| ツール | 説明 | 主な引数 |
+| --- | --- | --- |
+| `list_workplaces` | 職場一覧を取得 | なし |
+| `create_workplace` | 職場を作成 | `name`（必須）, `color`（`#RRGGBB` / `#AARRGGBB`）, `baseHourlyRate`, `nightPremiumPercent`, `transportAllowance`, `payPeriodCloseDay` |
+| `update_workplace` | 職場を部分更新 | `id`（必須）＋更新する項目 |
+| `delete_workplace` | 職場と関連シフトを削除 | `id`（必須） |
+| `list_shifts` | シフト一覧を取得（実働・深夜・概算付き） | `yearMonth`（`yyyy-MM`）, `workplaceId` |
+| `create_shift` | シフトを作成 | `workplaceId`, `date`（`yyyy-MM-dd`）, `start` / `end`（`HH:mm`）, `breakMinutes`, `notes` |
+| `update_shift` | シフトを部分更新 | `id`（必須）＋更新する項目 |
+| `delete_shift` | シフトを削除 | `id`（必須） |
+| `get_salary_summary` | 給与を概算集計（職場別内訳含む） | `yearMonth`, `workplaceId` |
+| `export_csv` | 全シフトを CSV 出力（任意でファイル保存） | `path`（省略時は CSV 文字列を返す） |
+| `import_csv` | CSV を取り込み（未登録職場は自動作成） | `csv` または `path`（どちらか一方） |
+
+- 既定値: 職場の `baseHourlyRate` は 1200、`nightPremiumPercent` は 25、`transportAllowance` は 0、`payPeriodCloseDay` は 31、`color` はパレットから自動選択。シフトの `breakMinutes` は 0、`notes` は空文字。
+- `list_shifts` / `get_salary_summary` のフィルタ（`yearMonth`, `workplaceId`）を省略すると「絞り込まない」意味です。両方省略すると全期間・全職場を対象にします。
+- ツールの実行時エラー（入力検証・対象不在など）は MCP の `isError: true` と日本語メッセージで返します。未知のツール名や不正な JSON-RPC は JSON-RPC エラー（`-32602` など）で返します。
 
 ## 給与計算ルール（概算）
 
@@ -68,14 +132,15 @@ date,workplace,start,end,break_minutes,notes
 - エクスポートは UTF-8（BOM 付き）・CRLF。インポートは BOM 有無・CRLF/LF・ヘッダー有無に対応
 - 不正行はスキップし、行番号付きのエラーを結果ダイアログに表示します
 
-CSV 仕様は Android 版・デスクトップ版で共通です（`:shared` の `ShiftCsv`）。
+CSV 仕様は GUI・MCP ツール（`export_csv` / `import_csv`）で共通です（`:shared` の `ShiftCsv`）。
 
 ## 技術スタック
 
-- Kotlin 2.0.21 / AGP 8.7.2 / Gradle 8.12 / JDK 17
-- **Android**: Jetpack Compose（BOM 2024.12.01）+ Material 3 + Navigation Compose / Room 2.6.1 + KSP / compileSdk・targetSdk 35、minSdk 26
-- **Desktop**: Compose Multiplatform Desktop 1.7.3（Material 3・Material Icons Extended）/ kotlinx.serialization JSON 1.7.3 / kotlinx.coroutines-swing 1.9.0
-- **Shared**: Kotlin/JVM ライブラリ（`:shared`）— `SalaryCalculator`・`ShiftTime`・`ShiftCsv`・`Palette`・共通モデル・フォーマッタ
+- Kotlin 2.0.21 / Gradle 8.12 / JDK 17
+- Compose Multiplatform Desktop 1.7.3（Material 3・Material Icons Extended）
+- kotlinx.serialization JSON 1.7.3 / kotlinx.coroutines-swing 1.9.0
+- MCP サーバー: 外部ライブラリなしの自前実装（stdio・JSON-RPC 2.0、`kotlinx.serialization.json` で処理）
+- 共通モジュール `:shared`: Kotlin/JVM ライブラリ（`SalaryCalculator`・`ShiftTime`・`ShiftCsv`・`Palette`・共通モデル・フォーマッタ）
 - テスト: JUnit 4、デスクトップ UI テストは Compose UI Test（`runDesktopComposeUiTest`）
 
 ## ディレクトリ構成
@@ -88,43 +153,37 @@ shared/src/main/kotlin/com/terryblossom/openshiftboard/
   ui/        表示フォーマッタ（Formatters）
 shared/src/test/kotlin/...   共通ロジックの単体テスト
 
-app/src/main/java/com/terryblossom/openshiftboard/
-  MainActivity.kt / ShiftBoardApp.kt
-  data/      Room エンティティ・DAO・DB・リポジトリ
-  ui/        カレンダー・シフト編集・職場管理・給与・設定・同期設計・テーマ・共通部品
-
 desktop/src/main/kotlin/com/terryblossom/openshiftboard/desktop/
-  Main.kt    Compose Desktop エントリポイント
+  Main.kt   エントリポイント（GUI / --mcp で分岐）
+  BuildInfo.kt
   data/      JSON ローカル保存リポジトリ（DesktopRepository）・保存先解決
+  mcp/       MCP サーバー（McpServer・McpToolSchemas・McpToolHandler・McpCli）
   ui/        カレンダー・シフト編集・職場管理・給与・設定・同期設計・テーマ・共通部品
-desktop/src/test/kotlin/...  リポジトリテスト・Compose UI テスト
+desktop/src/test/kotlin/...  リポジトリテスト・MCP テスト・Compose UI テスト
 
-docs/shiftboard-sync.md      将来の同期設計（Android・デスクトップ共通の同期方針）
+docs/shiftboard-sync.md      将来の同期設計
+docs/desktop-calendar.png    カレンダー画面のスクリーンショット
 ```
 
 ## ビルドとテスト
 
-前提:
-
-- JDK 17（デスクトップの `createDistributable` は `jpackage` を使うため JDK 17 を推奨）
-- Android SDK Platform 35（Android 版をビルドする場合）
-- `ANDROID_HOME` / `ANDROID_SDK_ROOT` を設定するか、`local.properties` に `sdk.dir` を記載（`local.properties` は Git 管理外）
+前提: JDK 17（デスクトップの `createDistributable` / `packageMsi` は `jpackage` を使うため）。
 
 ```bash
 # 共通ロジックの単体テスト
 ./gradlew :shared:test
 
-# デスクトップ版のリポジトリテスト + Compose UI テスト
+# デスクトップ版のテスト（リポジトリ・MCP・Compose UI）
 ./gradlew :desktop:test
 
-# Android 版の単体テスト（現状は共通モジュール側に移設済みのため NO-SOURCE）
-./gradlew :app:testDebugUnitTest
+# すべてのテスト
+./gradlew :shared:test :desktop:test
 
-# Android デバッグ APK ビルド
-./gradlew :app:assembleDebug
-
-# デスクトップ版を開発実行
+# デスクトップ版を開発実行（GUI）
 ./gradlew :desktop:run
+
+# MCP サーバーとして開発実行
+./gradlew :desktop:run --args="--mcp"
 
 # Windows 向け配布用アプリイメージ（jpackage、exe 同梱）
 ./gradlew :desktop:createDistributable
@@ -139,27 +198,28 @@ Windows では `gradlew.bat` を使用してください。
 ### デスクトップ版のデータ保存先
 
 - 既定: `%APPDATA%\OpenShiftBoard\data.json`（Windows）、それ以外は `~/.openshiftboard/data.json`
-- 環境変数 `OPENSHIFTBOARD_DATA_DIR`、または JVM プロパティ `-Dopenshiftboard.dataDir=...` で保存ディレクトリを変更できます。
-- 保存ファイルが壊れている場合は `.corrupt-<timestamp>.bak` に退避してから空のデータで起動し、設定画面に警告を表示します。
+- 環境変数 `OPENSHIFTBOARD_DATA_DIR`、`--data-dir <dir>`、または JVM プロパティ `-Dopenshiftboard.dataDir=...` で保存ディレクトリを変更できます。
+- 保存ファイルが壊れている場合は `.corrupt-<timestamp>.bak` に退避してから空のデータで起動し、設定画面（MCP では stderr）に警告を表示します。
 
 ### テスト対象
 
 - `shared`: `SalaryCalculatorTest`（13件）— 通常・深夜・翌日跨ぎ・休憩・端数丸め・交通費・月次集計・職場別内訳
 - `shared`: `ShiftTimeTest`（4件）— 時刻計算・表示フォーマット・パース
 - `shared`: `ShiftCsvTest`（11件）— エンコード／デコード、クォート・カンマ・改行・BOM・CRLF、ヘッダー有無、不正行の行番号報告、ラウンドトリップ
-- `desktop`: `DesktopRepositoryTest`（6件）— JSON 永続化・再読込・更新／削除・職場削除のカスケード・CSV インポート（職場自動作成・大文字小文字照合）／エクスポートのラウンドトリップ・破損ファイルの退避
-- `desktop`: `DesktopAppUiTest`（3件）— 職場登録→シフト登録→カレンダー集計→給与・職場・設定画面の表示、シフト編集・削除・職場削除、不正入力時のバリデーション
+- `desktop`: `DesktopRepositoryTest`（6件）— JSON 永続化・再読込・更新／削除・職場削除のカスケード・CSV インポート／エクスポート・破損ファイルの退避
+- `desktop`: `McpServerTest`（9件）— `initialize` のプロトコル交渉、通知・エラー応答、`tools/list` の11ツール定義、職場 CRUD、シフト CRUD・フィルタ・検証、職場削除カスケード、給与集計、CSV 入出力、stdio の改行区切り処理
+- `desktop`: `McpCliTest`（2件）— `--mcp` / `--data-dir` 引数解析、`--data-dir` 指定時の MCP 実行と永続化
+- `desktop`: `DesktopAppUiTest`（3件）— 職場登録→シフト登録→カレンダー集計→給与・職場・設定画面（MCP 表示を含む）、シフト編集・削除・職場削除、不正入力時のバリデーション
 
 ## セキュリティ・プライバシー
 
-- Android 版はインターネット権限を要求せず、データは端末内の Room DB にのみ保存します。
-- デスクトップ版もネットワーク通信を行わず、データはローカルの JSON ファイルにのみ保存します。
+- デスクトップ版はネットワーク通信を行わず、データはローカルの JSON ファイルにのみ保存します。
+- MCP サーバーは標準入出力（stdio）のみで通信し、ポートを開きません。起動した AI クライアントはローカルデータの読み書きができるため、信頼できるクライアントのみ接続してください。
 - 認証情報・API キー・実データはリポジトリに含めません。
-- `local.properties` や署名ファイル等は `.gitignore` で除外しています。
 
 ## 同期設計
 
-クラウド同期・バックアップの将来設計は [docs/shiftboard-sync.md](docs/shiftboard-sync.md) を参照してください。Android 版・デスクトップ版の設定画面「同期設計」からもアプリ内で閲覧できます。
+クラウド同期・バックアップの将来設計は [docs/shiftboard-sync.md](docs/shiftboard-sync.md) を参照してください。設定画面の「同期設計」からもアプリ内で閲覧できます。
 
 ## ライセンス
 
