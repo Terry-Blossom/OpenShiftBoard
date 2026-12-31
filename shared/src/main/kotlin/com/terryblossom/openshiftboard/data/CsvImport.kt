@@ -188,6 +188,7 @@ object CsvImport {
         val startIndex = columns.getValue(ShiftCol.START)
         val endIndex = columns.getValue(ShiftCol.END)
         val workplaceIndex = columns.getValue(ShiftCol.WORKPLACE)
+        val shiftNameIndex = columns[ShiftCol.SHIFT_NAME]
         val breakIndex = columns[ShiftCol.BREAK]
         val maxMappedIndex = columns.values.maxOrNull() ?: 0
         val rows = mutableListOf<CsvShiftRow>()
@@ -214,7 +215,12 @@ object CsvImport {
                 continue
             }
 
-            val workplaceName = fields[workplaceIndex].trim()
+            val rawWorkplaceName = fields[workplaceIndex].trim()
+            val shiftName = shiftNameIndex?.let { fields.getOrNull(it)?.trim() }.orEmpty()
+            // シフトボードの「単発」シフトは職場列が空で、シフト名列に店名が入る。
+            // 職場列が空でもシフト名が非空なら、それを職場名として採用する（両方空なら引き続きエラー）。
+            val usedShiftNameAsWorkplace = rawWorkplaceName.isEmpty() && shiftName.isNotEmpty()
+            val workplaceName = if (rawWorkplaceName.isEmpty()) shiftName else rawWorkplaceName
             if (workplaceName.isEmpty()) {
                 errors.add(CsvRowError(record.line, "職場名が空です"))
                 continue
@@ -258,7 +264,11 @@ object CsvImport {
                     startMinute = start,
                     endMinute = end,
                     breakMinutes = breakMinutes,
-                    notes = buildShiftboardNotes(fields, columns),
+                    notes = buildShiftboardNotes(
+                        fields,
+                        columns,
+                        includeShiftName = !usedShiftNameAsWorkplace,
+                    ),
                 ),
             )
         }
@@ -269,9 +279,18 @@ object CsvImport {
     /**
      * 14 列シフト CSV のメモは、シフト名・ステータス・メモのうち空でないものを ` / ` で連結して notes に格納する。
      * グループ・深夜休憩・日給・深夜手当・交通費・手当は取り込み対象外（給与は職場設定から再計算）。
+     * シフト名を職場名へフォールバックした行では、同じ文字列が notes に重複しないようシフト名を除外する。
      */
-    private fun buildShiftboardNotes(fields: List<String>, columns: Map<ShiftCol, Int>): String =
-        listOf(ShiftCol.SHIFT_NAME, ShiftCol.STATUS, ShiftCol.NOTES)
+    private fun buildShiftboardNotes(
+        fields: List<String>,
+        columns: Map<ShiftCol, Int>,
+        includeShiftName: Boolean = true,
+    ): String =
+        listOfNotNull(
+            ShiftCol.SHIFT_NAME.takeIf { includeShiftName },
+            ShiftCol.STATUS,
+            ShiftCol.NOTES,
+        )
             .mapNotNull { col ->
                 columns[col]?.let { fields.getOrNull(it)?.trim() }?.takeIf { it.isNotEmpty() }
             }

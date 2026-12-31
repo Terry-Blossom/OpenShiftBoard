@@ -116,6 +116,62 @@ class CsvImportTest {
     }
 
     @Test
+    fun parseShiftboardShifts_fallsBackToShiftNameWhenWorkplaceIsBlank() {
+        // シフトボードの「単発」シフトは職場列が空で、シフト名列に店名が入る（実データ 2026-12-31 の形そのまま）。
+        val csv = listOf(
+            shiftboardShiftHeader,
+            "2022-12-25,16:00,20:00,0,0,,,ファミマ上池代夫婦坂店,単発,1500,,734,,",
+            "2023-03-22,10:30,14:00,0,0,,,イタリアン,単発,4000,,1000,,",
+            "2023-04-12,17:00,21:00,0,0,,,単発バイト,単発,1300,,900,,",
+        ).joinToString("\r\n")
+
+        val parsed = shiftsOf(csv)
+
+        assertEquals(CsvFormat.SHIFTBOARD_SHIFTS_14COL, parsed.format)
+        assertTrue(parsed.errors.toString(), parsed.errors.isEmpty())
+        assertEquals(3, parsed.rows.size)
+        assertEquals(
+            listOf("ファミマ上池代夫婦坂店", "イタリアン", "単発バイト"),
+            parsed.rows.map { it.workplaceName },
+        )
+        // 職場名へフォールバックしたシフト名は notes に重複させない（ステータスのみ残る）
+        assertEquals(listOf("単発", "単発", "単発"), parsed.rows.map { it.notes })
+        assertEquals(16 * 60, parsed.rows[0].startMinute)
+        assertEquals(20 * 60, parsed.rows[0].endMinute)
+    }
+
+    @Test
+    fun parseShiftboardShifts_fallbackKeepsOtherNotesWithoutDuplicatingShiftName() {
+        val csv = listOf(
+            shiftboardShiftHeader,
+            "2026-12-30,09:00,17:00,60,0,,飲食,単発バイト,単発,1300,0,900,0,直行直帰",
+        ).joinToString("\r\n")
+
+        val parsed = shiftsOf(csv)
+
+        assertTrue(parsed.errors.toString(), parsed.errors.isEmpty())
+        val row = parsed.rows.single()
+        assertEquals("単発バイト", row.workplaceName)
+        assertEquals("単発 / 直行直帰", row.notes)
+    }
+
+    @Test
+    fun parseShiftboardShifts_errorsWhenWorkplaceAndShiftNameAreBothBlank() {
+        val csv = listOf(
+            shiftboardShiftHeader, // 1
+            "2026-12-30,09:00,17:00,60,0,,飲食,,単発,1300,0,900,0,両方空", // 2
+        ).joinToString("\r\n")
+
+        val parsed = shiftsOf(csv)
+
+        assertEquals(CsvFormat.SHIFTBOARD_SHIFTS_14COL, parsed.format)
+        assertTrue(parsed.rows.isEmpty())
+        assertEquals(1, parsed.errors.size)
+        assertEquals(2, parsed.errors.single().line)
+        assertTrue(parsed.errors.single().message.contains("職場名"))
+    }
+
+    @Test
     fun parseShiftboardShifts_treatsBlankBreakAsZero() {
         val csv = listOf(
             shiftboardShiftHeader,
@@ -155,7 +211,7 @@ class CsvImportTest {
             shiftboardShiftHeader, // 1
             "2026-12-30,09:00,17:00,60,0,カフェ,飲食,早番,確定,8500,0,500,0,ok", // 2
             "2026/12/30,09:00,17:00,60,0,カフェ,飲食,早番,確定,8500,0,500,0,日付不正", // 3
-            "2026-12-30,09:00,17:00,60,0,,飲食,早番,確定,8500,0,500,0,職場なし", // 4
+            "2026-12-30,09:00,17:00,60,0,,飲食,,確定,8500,0,500,0,職場もシフト名もなし", // 4
             "2026-12-30,25:00,17:00,60,0,カフェ,飲食,早番,確定,8500,0,500,0,開始不正", // 5
             "2026-12-30,09:00,99:00,60,0,カフェ,飲食,早番,確定,8500,0,500,0,終了不正", // 6
             "2026-12-30,09:00,09:00,60,0,カフェ,飲食,早番,確定,8500,0,500,0,同時刻", // 7
