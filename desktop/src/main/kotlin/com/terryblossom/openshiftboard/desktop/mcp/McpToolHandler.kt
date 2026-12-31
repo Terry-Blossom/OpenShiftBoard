@@ -1,6 +1,7 @@
 package com.terryblossom.openshiftboard.desktop.mcp
 
 import com.terryblossom.openshiftboard.data.Palette
+import com.terryblossom.openshiftboard.data.ShiftCsv
 import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
 import com.terryblossom.openshiftboard.domain.SalaryCalculator
 import com.terryblossom.openshiftboard.domain.ShiftTime
@@ -28,7 +29,7 @@ class McpToolException(message: String) : Exception(message)
  * DesktopRepository を介してローカル JSON データを読み書きし、GUI と同じ検証を行う。
  */
 class McpToolHandler(private val repository: DesktopRepository) {
-    fun call(name: String, arguments: JsonObject): JsonObject = when (name) {
+    suspend fun call(name: String, arguments: JsonObject): JsonObject = when (name) {
         "list_workplaces" -> listWorkplaces(arguments)
         "create_workplace" -> createWorkplace(arguments)
         "update_workplace" -> updateWorkplace(arguments)
@@ -43,6 +44,12 @@ class McpToolHandler(private val repository: DesktopRepository) {
         else -> throw McpToolException("不明なツールです: $name")
     }
 
+    private suspend fun <T> save(block: suspend () -> T): T = try {
+        block()
+    } catch (error: Exception) {
+        throw McpToolException(error.message ?: "保存に失敗しました")
+    }
+
     private fun listWorkplaces(arguments: JsonObject): JsonObject {
         arguments.ensureOnly()
         return buildJsonObject {
@@ -52,7 +59,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
         }
     }
 
-    private fun createWorkplace(arguments: JsonObject): JsonObject {
+    private suspend fun createWorkplace(arguments: JsonObject): JsonObject {
         arguments.ensureOnly(
             "name", "color", "baseHourlyRate", "nightPremiumPercent", "transportAllowance", "payPeriodCloseDay",
         )
@@ -66,7 +73,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
         val payPeriodCloseDay = arguments.intValue("payPeriodCloseDay") ?: 31
         validateWorkplaceFields(baseHourlyRate, nightPremiumPercent, transportAllowance, payPeriodCloseDay)
 
-        val id = repository.addWorkplace(
+        val id = save { repository.addWorkplace(
             WorkplaceRecord(
                 name = name,
                 colorArgb = color,
@@ -75,12 +82,12 @@ class McpToolHandler(private val repository: DesktopRepository) {
                 transportAllowance = transportAllowance,
                 payPeriodCloseDay = payPeriodCloseDay,
             ),
-        )
+        ) }
         val saved = requireWorkplace(id)
         return buildJsonObject { put("workplace", saved.toJson()) }
     }
 
-    private fun updateWorkplace(arguments: JsonObject): JsonObject {
+    private suspend fun updateWorkplace(arguments: JsonObject): JsonObject {
         arguments.ensureOnly(
             "id", "name", "color", "baseHourlyRate", "nightPremiumPercent", "transportAllowance", "payPeriodCloseDay",
         )
@@ -102,16 +109,16 @@ class McpToolHandler(private val repository: DesktopRepository) {
             transportAllowance = transportAllowance,
             payPeriodCloseDay = payPeriodCloseDay,
         )
-        repository.updateWorkplace(updated)
+        save { repository.updateWorkplace(updated) }
         return buildJsonObject { put("workplace", updated.toJson()) }
     }
 
-    private fun deleteWorkplace(arguments: JsonObject): JsonObject {
+    private suspend fun deleteWorkplace(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("id")
         val id = arguments.requiredLong("id")
         requireWorkplace(id)
         val deletedShiftCount = repository.data.value.shifts.count { it.workplaceId == id }
-        repository.deleteWorkplace(id)
+        save { repository.deleteWorkplace(id) }
         return buildJsonObject {
             put("deleted", true)
             put("id", id)
@@ -136,7 +143,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
         }
     }
 
-    private fun createShift(arguments: JsonObject): JsonObject {
+    private suspend fun createShift(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("workplaceId", "date", "start", "end", "breakMinutes", "notes")
         val workplaceId = arguments.requiredLong("workplaceId")
         val workplace = requireWorkplace(workplaceId)
@@ -147,7 +154,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
         val notes = arguments.stringValue("notes") ?: ""
         validateShiftTimes(start, end, breakMinutes)
 
-        val id = repository.addShift(
+        val id = save { repository.addShift(
             ShiftRecord(
                 workplaceId = workplaceId,
                 dateEpochDay = date.toEpochDay(),
@@ -156,12 +163,12 @@ class McpToolHandler(private val repository: DesktopRepository) {
                 breakMinutes = breakMinutes,
                 notes = notes.trim(),
             ),
-        )
+        ) }
         val saved = repository.data.value.shifts.first { it.id == id }
         return buildJsonObject { put("shift", shiftJson(saved, workplace)) }
     }
 
-    private fun updateShift(arguments: JsonObject): JsonObject {
+    private suspend fun updateShift(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("id", "workplaceId", "date", "start", "end", "breakMinutes", "notes")
         val id = arguments.requiredLong("id")
         val existing = repository.data.value.shifts.firstOrNull { it.id == id }
@@ -183,16 +190,16 @@ class McpToolHandler(private val repository: DesktopRepository) {
             breakMinutes = breakMinutes,
             notes = notes,
         )
-        repository.updateShift(updated)
+        save { repository.updateShift(updated) }
         return buildJsonObject { put("shift", shiftJson(updated, workplace)) }
     }
 
-    private fun deleteShift(arguments: JsonObject): JsonObject {
+    private suspend fun deleteShift(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("id")
         val id = arguments.requiredLong("id")
         val existing = repository.data.value.shifts.firstOrNull { it.id == id }
             ?: throw McpToolException("シフトが見つかりません: id=$id")
-        repository.deleteShift(existing.id)
+        save { repository.deleteShift(existing.id) }
         return buildJsonObject {
             put("deleted", true)
             put("id", id)
@@ -266,7 +273,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
         }
     }
 
-    private fun importCsv(arguments: JsonObject): JsonObject {
+    private suspend fun importCsv(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("csv", "path")
         val csvText = arguments.stringValue("csv")
         val pathText = arguments.stringValue("path")
@@ -277,7 +284,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
             throw McpToolException("csv と path はどちらか一方のみ指定してください")
         }
         val text = if (csvText != null) csvText else readCsvFile(pathText ?: "")
-        val result = repository.importCsv(text)
+        val result = save { repository.importCsv(text) }
         return buildJsonObject {
             put("importType", result.importType.name.lowercase(Locale.ROOT))
             put("format", result.format.id)
@@ -301,6 +308,9 @@ class McpToolHandler(private val repository: DesktopRepository) {
         if (pathText.isBlank()) throw McpToolException("path が空です")
         val path = resolvePath(pathText)
         return try {
+            if (Files.size(path) > ShiftCsv.MAX_CSV_BYTES) {
+                throw McpToolException("CSVサイズが上限（" + (ShiftCsv.MAX_CSV_BYTES / 1024 / 1024) + " MiB）を超えています")
+            }
             Files.readString(path, Charsets.UTF_8)
         } catch (error: Exception) {
             throw McpToolException("CSV ファイルを読み込めませんでした: ${error.message ?: "不明なエラー"}")

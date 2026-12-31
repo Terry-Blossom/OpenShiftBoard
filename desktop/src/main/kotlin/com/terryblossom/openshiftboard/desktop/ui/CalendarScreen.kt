@@ -37,6 +37,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -58,6 +59,7 @@ import com.terryblossom.openshiftboard.ui.formatDateLong
 import com.terryblossom.openshiftboard.ui.formatDuration
 import com.terryblossom.openshiftboard.ui.formatMonth
 import com.terryblossom.openshiftboard.ui.formatYen
+import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.YearMonth
 
@@ -77,6 +79,8 @@ fun CalendarScreen(
     onOpenWorkplaces: () -> Unit,
 ) {
     val data by repository.data.collectAsState()
+    val saveError by repository.saveError.collectAsState()
+    val scope = rememberCoroutineScope()
     val today = LocalDate.now()
     var month by remember { mutableStateOf(YearMonth.now()) }
 
@@ -158,6 +162,15 @@ fun CalendarScreen(
             }
 
             Spacer(Modifier.height(10.dp))
+
+            if (saveError != null) {
+                Text(
+                    text = saveError!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                )
+                Spacer(Modifier.height(8.dp))
+            }
 
             Surface(
                 shape = RoundedCornerShape(18.dp),
@@ -292,11 +305,15 @@ fun CalendarScreen(
                     workplaces = data.workplaces,
                     onDismiss = { editorTarget = null },
                     onSave = { shift ->
-                        if (target.initial == null) repository.addShift(shift) else repository.updateShift(shift)
+                        scope.launch {
+                            runCatching {
+                                if (target.initial == null) repository.addShift(shift) else repository.updateShift(shift)
+                            }
+                        }
                         editorTarget = null
                     },
                     onDelete = { shift ->
-                        repository.deleteShift(shift.id)
+                        scope.launch { runCatching { repository.deleteShift(shift.id) } }
                         editorTarget = null
                     },
                 )
@@ -311,7 +328,7 @@ fun CalendarScreen(
                     pendingDateAfterWorkplace = null
                 },
                 onSave = { workplace ->
-                    repository.addWorkplace(workplace)
+                    scope.launch { runCatching { repository.addWorkplace(workplace) } }
                     showWorkplaceEditor = false
                     val date = pendingDateAfterWorkplace
                     pendingDateAfterWorkplace = null

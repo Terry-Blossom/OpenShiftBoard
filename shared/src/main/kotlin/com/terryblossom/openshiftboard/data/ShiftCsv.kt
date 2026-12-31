@@ -33,12 +33,16 @@ data class CsvParseResult(
  */
 object ShiftCsv {
     const val HEADER = "date,workplace,start,end,break_minutes,notes"
+    const val MAX_CSV_BYTES: Int = 10 * 1024 * 1024
+    const val MAX_CSV_ROWS: Int = 50_000
+    private val FORMULA_TRIGGERS = setOf('=', '+', '-', '@', '\t', '\r')
     private val HEADER_FIELDS = listOf("date", "workplace", "start", "end", "break_minutes", "notes")
 
     fun encode(
         rows: List<CsvShiftRow>,
         withBom: Boolean = true,
         lineEnding: String = "\r\n",
+        sanitizeFormulas: Boolean = false,
     ): String {
         val sb = StringBuilder()
         if (withBom) sb.append('\uFEFF')
@@ -46,11 +50,11 @@ object ShiftCsv {
         for (row in rows) {
             val fields = listOf(
                 row.date.toString(),
-                row.workplaceName,
+                if (sanitizeFormulas) sanitizeFormula(row.workplaceName) else row.workplaceName,
                 ShiftTime.formatClockPadded(row.startMinute),
                 ShiftTime.formatClockPadded(row.endMinute),
                 row.breakMinutes.toString(),
-                row.notes,
+                if (sanitizeFormulas) sanitizeFormula(row.notes) else row.notes,
             )
             sb.append(fields.joinToString(",") { escape(fields = it) }).append(lineEnding)
         }
@@ -84,7 +88,7 @@ object ShiftCsv {
                 continue
             }
 
-            val workplaceName = fields[1].trim()
+            val workplaceName = unsanitizeFormula(fields[1].trim())
             if (workplaceName.isEmpty()) {
                 errors.add(CsvRowError(record.line, "職場名が空です"))
                 continue
@@ -125,13 +129,19 @@ object ShiftCsv {
                     startMinute = start,
                     endMinute = end,
                     breakMinutes = breakMinutes,
-                    notes = fields[5],
+                    notes = unsanitizeFormula(fields[5]),
                 ),
             )
         }
 
         return CsvParseResult(rows = rows, errors = errors)
     }
+
+    internal fun sanitizeFormula(value: String): String =
+        if (value.isNotEmpty() && value[0] in FORMULA_TRIGGERS) "'" + value else value
+
+    internal fun unsanitizeFormula(value: String): String =
+        if (value.length >= 2 && value[0] == '\'' && value[1] in FORMULA_TRIGGERS) value.substring(1) else value
 
     private fun escape(fields: String): String {
         val needsQuote = fields.any { it == ',' || it == '"' || it == '\n' || it == '\r' } ||
@@ -150,6 +160,9 @@ object ShiftCsv {
     internal data class Tokenized(val records: List<RawRecord>, val errors: List<CsvRowError>)
 
     internal fun tokenize(csv: String): Tokenized {
+        if (csv.toByteArray(Charsets.UTF_8).size > MAX_CSV_BYTES) {
+            return Tokenized(emptyList(), listOf(CsvRowError(1, "CSVサイズが上限（" + (MAX_CSV_BYTES / 1024 / 1024) + " MiB）を超えています")))
+        }
         val text = if (csv.startsWith("\uFEFF")) csv.substring(1) else csv
         val records = mutableListOf<RawRecord>()
         val errors = mutableListOf<CsvRowError>()
@@ -196,6 +209,10 @@ object ShiftCsv {
                         fields.add(field.toString())
                         field.setLength(0)
                         records.add(RawRecord(recordLine, fields.toList()))
+                        if (records.size > MAX_CSV_ROWS) {
+                            errors.add(CsvRowError(recordLine, "CSV行数が上限（" + MAX_CSV_ROWS + "行）を超えています"))
+                            return Tokenized(records, errors)
+                        }
                         fields = mutableListOf()
                         line++
                         recordLine = line

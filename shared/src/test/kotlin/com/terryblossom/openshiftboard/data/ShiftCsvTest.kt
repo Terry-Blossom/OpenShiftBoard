@@ -174,4 +174,34 @@ class ShiftCsvTest {
         assertTrue(parsed.rows.isEmpty())
         assertTrue(parsed.errors.isEmpty())
     }
+
+    @Test
+    fun encode_sanitizeFormulas_prefixesTextColumnsOnlyWhenEnabled() {
+        val dangerous = row(workplace = "=cmd", notes = "@evil")
+        val sanitized = ShiftCsv.encode(listOf(dangerous), withBom = false, sanitizeFormulas = true)
+        assertTrue(sanitized.contains(",'=cmd,"))
+        assertTrue(sanitized.contains(",'@evil"))
+        // 日付・時刻・休憩時間などの非テキスト列はそのまま
+        assertTrue(sanitized.contains("2026-12-29,'=cmd,09:00,17:00,60,'@evil"))
+
+        val plain = ShiftCsv.encode(listOf(dangerous), withBom = false)
+        assertTrue(plain.contains(",=cmd,"))
+        assertEquals(listOf(dangerous), ShiftCsv.parse(sanitized).rows)
+    }
+
+    @Test
+    fun parse_oversizedCsv_reportsSizeError() {
+        val parsed = ShiftCsv.parse("x".repeat(ShiftCsv.MAX_CSV_BYTES + 1))
+        assertTrue(parsed.rows.isEmpty())
+        assertEquals(1, parsed.errors.size)
+        assertTrue(parsed.errors[0].message.contains("サイズ"))
+    }
+
+    @Test
+    fun parse_tooManyRows_reportsRowLimitError() {
+        val line = "2026-12-29,カフェ,09:00,17:00,60,メモ\n"
+        val csv = ShiftCsv.HEADER + "\n" + line.repeat(ShiftCsv.MAX_CSV_ROWS + 1)
+        val parsed = ShiftCsv.parse(csv)
+        assertTrue(parsed.errors.any { it.message.contains("行数") })
+    }
 }

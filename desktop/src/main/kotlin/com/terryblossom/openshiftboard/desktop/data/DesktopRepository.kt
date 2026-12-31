@@ -8,9 +8,14 @@ import com.terryblossom.openshiftboard.data.ParsedCsvImport
 import com.terryblossom.openshiftboard.data.ShiftCsv
 import com.terryblossom.openshiftboard.model.ShiftRecord
 import com.terryblossom.openshiftboard.model.WorkplaceRecord
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -72,6 +77,8 @@ data class StoredData(
     val shifts: List<StoredShift> = emptyList(),
 )
 
+class RepositorySaveException(message: String, cause: Throwable) : Exception(message, cause)
+
 data class DesktopData(
     val workplaces: List<WorkplaceRecord> = emptyList(),
     val shifts: List<ShiftRecord> = emptyList(),
@@ -88,8 +95,13 @@ class DesktopRepository(private val file: Path) {
         ignoreUnknownKeys = true
     }
 
+    private val mutex = Mutex()
+
     private val _data = MutableStateFlow(DesktopData())
     val data: StateFlow<DesktopData> = _data.asStateFlow()
+
+    private val _saveError = MutableStateFlow<String?>(null)
+    val saveError: StateFlow<String?> = _saveError.asStateFlow()
 
     var loadWarning: String? = null
         private set
@@ -100,26 +112,26 @@ class DesktopRepository(private val file: Path) {
 
     val dataFilePath: Path get() = file
 
-    fun addWorkplace(workplace: WorkplaceRecord): Long {
+    suspend fun addWorkplace(workplace: WorkplaceRecord): Long = mutex.withLock {
         val current = _data.value
         val id = (current.workplaces.maxOfOrNull { it.id } ?: 0L) + 1L
         val saved = workplace.copy(
             id = id,
             sortOrder = current.workplaces.size,
         )
-        commit(current.copy(workplaces = current.workplaces + saved))
-        return id
+        commitLocked(current.copy(workplaces = current.workplaces + saved))
+        id
     }
 
-    fun updateWorkplace(workplace: WorkplaceRecord) {
+    suspend fun updateWorkplace(workplace: WorkplaceRecord) = mutex.withLock {
         val current = _data.value
         val updated = current.workplaces.map { if (it.id == workplace.id) workplace else it }
-        commit(current.copy(workplaces = updated))
+        commitLocked(current.copy(workplaces = updated))
     }
 
-    fun deleteWorkplace(workplaceId: Long) {
+    suspend fun deleteWorkplace(workplaceId: Long) = mutex.withLock {
         val current = _data.value
-        commit(
+        commitLocked(
             current.copy(
                 workplaces = current.workplaces.filterNot { it.id == workplaceId },
                 shifts = current.shifts.filterNot { it.workplaceId == workplaceId },
@@ -127,23 +139,23 @@ class DesktopRepository(private val file: Path) {
         )
     }
 
-    fun addShift(shift: ShiftRecord): Long {
+    suspend fun addShift(shift: ShiftRecord): Long = mutex.withLock {
         val current = _data.value
         val id = (current.shifts.maxOfOrNull { it.id } ?: 0L) + 1L
         val saved = shift.copy(id = id)
-        commit(current.copy(shifts = current.shifts + saved))
-        return id
+        commitLocked(current.copy(shifts = current.shifts + saved))
+        id
     }
 
-    fun updateShift(shift: ShiftRecord) {
+    suspend fun updateShift(shift: ShiftRecord) = mutex.withLock {
         val current = _data.value
         val updated = current.shifts.map { if (it.id == shift.id) shift else it }
-        commit(current.copy(shifts = updated))
+        commitLocked(current.copy(shifts = updated))
     }
 
-    fun deleteShift(shiftId: Long) {
+    suspend fun deleteShift(shiftId: Long) = mutex.withLock {
         val current = _data.value
-        commit(current.copy(shifts = current.shifts.filterNot { it.id == shiftId }))
+        commitLocked(current.copy(shifts = current.shifts.filterNot { it.id == shiftId }))
     }
 
     fun exportCsv(): String {
@@ -162,7 +174,7 @@ class DesktopRepository(private val file: Path) {
                     notes = shift.notes,
                 )
             }
-        return ShiftCsv.encode(rows, withBom = true)
+        return ShiftCsv.encode(rows, withBom = true, sanitizeFormulas = true)
     }
 
     /**
@@ -170,14 +182,14 @@ class DesktopRepository(private val file: Path) {
      * - シフト CSV（従来 6 列 / シフトボード 14 列）: シフトを追加し、未登録の職場は自動作成する
      * - 勤務先 CSV（shiftboard_workplaces_*.csv）: 同名の既存職場は設定を更新し、なければ作成する
      */
-    fun importCsv(text: String): ImportResult {
-        return when (val parsed = CsvImport.parse(text)) {
-            is ParsedCsvImport.Shifts -> importShifts(parsed)
-            is ParsedCsvImport.Workplaces -> importWorkplaces(parsed)
+    suspend fun importCsv(text: String): ImportResult = mutex.withLock {
+        when (val parsed = CsvImport.parse(text)) {
+            is ParsedCsvImport.Shifts -> importShiftsLocked(parsed)
+            is ParsedCsvImport.Workplaces -> importWorkplacesLocked(parsed)
         }
     }
 
-    private fun importShifts(parsed: ParsedCsvImport.Shifts): ImportResult {
+    private suspend fun importShiftsLocked(parsed: ParsedCsvImport.Shifts): ImportResult {
         val current = _data.value
         val workplaces = current.workplaces.toMutableList()
         val shifts = current.shifts.toMutableList()
@@ -223,7 +235,7 @@ class DesktopRepository(private val file: Path) {
         }
 
         if (importedCount > 0) {
-            commit(DesktopData(workplaces = workplaces.toList(), shifts = shifts.toList()))
+            commitLocked(DesktopData(workplaces = workplaces.toList(), shifts = shifts.toList()))
         }
 
         return ImportResult(
@@ -235,7 +247,7 @@ class DesktopRepository(private val file: Path) {
         )
     }
 
-    private fun importWorkplaces(parsed: ParsedCsvImport.Workplaces): ImportResult {
+    private suspend fun importWorkplacesLocked(parsed: ParsedCsvImport.Workplaces): ImportResult {
         val current = _data.value
         val workplaces = current.workplaces.toMutableList()
         val workplacesByName = workplaces.associateBy { workplaceKey(it.name) }.toMutableMap()
@@ -283,7 +295,7 @@ class DesktopRepository(private val file: Path) {
         }
 
         if (changed) {
-            commit(current.copy(workplaces = workplaces.toList()))
+            commitLocked(current.copy(workplaces = workplaces.toList()))
         }
 
         return ImportResult(
@@ -297,8 +309,18 @@ class DesktopRepository(private val file: Path) {
 
     private fun workplaceKey(name: String): String = name.trim().lowercase(Locale.ROOT)
 
-    private fun commit(newData: DesktopData) {
-        persist(newData)
+    /** mutex 保持中のみ呼ぶ。永続化に成功してから状態を反映し、失敗時は状態を変えずエラー通知する。 */
+    private suspend fun commitLocked(newData: DesktopData) {
+        try {
+            withContext(Dispatchers.IO) { persist(newData) }
+        } catch (error: CancellationException) {
+            throw error
+        } catch (error: Exception) {
+            val message = "保存に失敗しました: ${error.message ?: "不明なエラー"}"
+            _saveError.value = message
+            throw RepositorySaveException(message, error)
+        }
+        _saveError.value = null
         _data.value = newData
     }
 
@@ -372,12 +394,17 @@ class DesktopRepository(private val file: Path) {
             },
         )
         val payload = json.encodeToString(stored)
-        val temp = file.resolveSibling("${file.fileName}.tmp")
-        Files.writeString(temp, payload, Charsets.UTF_8)
+        val targetDir = file.toAbsolutePath().parent ?: file.toAbsolutePath()
+        val temp = Files.createTempFile(targetDir, "${file.fileName}.", ".tmp")
         try {
-            Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: IOException) {
-            Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
+            Files.writeString(temp, payload, Charsets.UTF_8)
+            try {
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: IOException) {
+                Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            runCatching { Files.deleteIfExists(temp) }
         }
     }
 }
