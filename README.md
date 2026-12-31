@@ -76,6 +76,23 @@ OpenShiftBoard.exe --mcp
 
 環境変数 `OPENSHIFTBOARD_DATA_DIR` で指定しても同じです。開発時は `./gradlew :desktop:run --args="--mcp"` でも起動できます（実運用の MCP クライアントからは Gradle ではなく exe を直接起動してください。Gradle のログが stdout を汚すためです）。
 
+### OpenMausBot での登録例
+
+OpenMausBot の場合は **Plugins → MCP servers → Add server** に次の `mcpServers` JSON を貼り付けて追加します（`command` は実際の `OpenShiftBoard.exe` の絶対パスに置き換えてください）。
+
+```json
+{
+  "mcpServers": {
+    "openshiftboard": {
+      "command": "C:\\Users\\<user>\\Apps\\OpenShiftBoard\\OpenShiftBoard.exe",
+      "args": ["--mcp"]
+    }
+  }
+}
+```
+
+接続テストで 11 ツールが認識されれば成功です。`list_shifts` などを使わせたいボット（例: 秘書）にアクセスを許可すると、次のタスクから利用できます。
+
 ### ツール一覧
 
 | ツール | 説明 | 主な引数 |
@@ -95,6 +112,19 @@ OpenShiftBoard.exe --mcp
 - 既定値: 職場の `baseHourlyRate` は 1200、`nightPremiumPercent` は 25、`transportAllowance` は 0、`payPeriodCloseDay` は 31、`color` はパレットから自動選択。シフトの `breakMinutes` は 0、`notes` は空文字。
 - `list_shifts` / `get_salary_summary` のフィルタ（`yearMonth`, `workplaceId`）を省略すると「絞り込まない」意味です。両方省略すると全期間・全職場を対象にします。
 - ツールの実行時エラー（入力検証・対象不在など）は MCP の `isError: true` と日本語メッセージで返します。未知のツール名や不正な JSON-RPC は JSON-RPC エラー（`-32602` など）で返します。
+
+## カレンダー反映（A方式：重複スキップ）
+
+切り替え日以降は、シフトボード本体（Morphe パッチ）のカレンダー自動連携をオフにし、OpenShiftBoard のシフトを秘書ボット経由でカレンダーへ反映します。本体の自動連携と併用すると同じシフトが二重に登録されるため、切り替え日以降は本体側をオフにしておきます。
+
+1. 秘書ボットが OpenShiftBoard の MCP ツール `list_shifts` で対象月のシフトを取得する（例: `yearMonth` に `2027-01` を指定。返る各シフトに `date` / `start` / `end` / `workplaceName` が含まれる）。
+2. カレンダーの既存予定と照合する。
+3. **同じ日・同じ時間帯・同じ職場名**の予定が既にあれば **スキップ**する。
+4. なければカレンダーに予定を追加する。
+
+- 一致判定は「日付（`date`）・時間帯（`start`〜`end`）・職場名（`workplaceName`）」の 3 点で行います。
+- 何度実行しても、既存の予定と一致するシフトは追加されません。
+- 登録済みの予定に対するシフトの変更・削除は自動では追従しません（必要に応じて手動で直します）。
 
 ## 給与計算ルール（概算）
 
@@ -184,6 +214,15 @@ desktop/src/test/kotlin/...  リポジトリテスト・MCP テスト・Compose 
 docs/shiftboard-sync.md      将来の同期設計
 docs/desktop-calendar.png    カレンダー画面のスクリーンショット
 ```
+
+## Windows 配布版の入手と起動（GitHub Release）
+
+1. [Releases（v0.2.0）](https://github.com/Terry-Blossom/OpenShiftBoard/releases/tag/v0.2.0) から `OpenShiftBoard-0.2.0-windows-x64.zip` をダウンロードします。
+2. 任意のフォルダ（例: `C:\Users\<user>\Apps\`）に展開すると `OpenShiftBoard\OpenShiftBoard.exe` ができます。
+3. `OpenShiftBoard.exe` をダブルクリックすると GUI が起動します。MCP クライアントからは `OpenShiftBoard.exe --mcp` として起動します（登録方法は下記「MCP サーバー（AI 連携）」を参照）。
+
+- zip には exe と同梱ランタイムが入っており、単体で動作します（JDK のインストールは不要）。
+- データは既定で `%APPDATA%\OpenShiftBoard\data.json` に保存されます。
 
 ## ビルドとテスト
 
