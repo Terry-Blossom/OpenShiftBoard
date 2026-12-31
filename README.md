@@ -222,6 +222,7 @@ docs/desktop-calendar.png    カレンダー画面のスクリーンショット
 3. `OpenShiftBoard.exe` をダブルクリックすると GUI が起動します。MCP クライアントからは `OpenShiftBoard.exe --mcp` として起動します（登録方法は下記「MCP サーバー（AI 連携）」を参照）。
 
 - zip には exe と同梱ランタイムが入っており、単体で動作します（JDK のインストールは不要）。
+- Windows インストーラー版として `OpenShiftBoard-0.2.0.msi` も同じ Release に添付しています。
 - データは既定で `%APPDATA%\OpenShiftBoard\data.json` に保存されます。
 
 ## ビルドとテスト
