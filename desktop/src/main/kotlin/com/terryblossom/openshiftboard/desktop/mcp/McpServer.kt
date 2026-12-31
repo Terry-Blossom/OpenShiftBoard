@@ -2,6 +2,7 @@ package com.terryblossom.openshiftboard.desktop.mcp
 
 import com.terryblossom.openshiftboard.desktop.BuildInfo
 import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
+import kotlinx.coroutines.runBlocking
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonNull
@@ -129,7 +130,7 @@ class McpServer(
         }
 
         return try {
-            val payload = toolHandler.call(name, arguments)
+            val payload = runBlocking { toolHandler.call(name, arguments) }
             toolResult(payload, isError = false)
         } catch (error: McpToolException) {
             toolResult(JsonPrimitive(error.message ?: "エラー"), isError = true)

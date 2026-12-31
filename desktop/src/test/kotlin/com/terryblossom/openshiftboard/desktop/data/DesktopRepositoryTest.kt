@@ -10,7 +10,12 @@ import com.terryblossom.openshiftboard.model.WorkplaceRecord
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.runBlocking
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
@@ -45,7 +50,7 @@ class DesktopRepositoryTest {
         )
 
     @Test
-    fun newRepository_startsEmptyWithoutCreatingFileUntilMutation() {
+    fun newRepository_startsEmptyWithoutCreatingFileUntilMutation() = runBlocking {
         val file = newFile()
         val repository = DesktopRepository(file)
 
@@ -55,7 +60,7 @@ class DesktopRepositoryTest {
     }
 
     @Test
-    fun addAndUpdate_persistAcrossReload() {
+    fun addAndUpdate_persistAcrossReload() = runBlocking {
         val file = newFile()
         val repository = DesktopRepository(file)
 
@@ -81,7 +86,7 @@ class DesktopRepositoryTest {
     }
 
     @Test
-    fun deleteOperations_removeOnlyTheTarget() {
+    fun deleteOperations_removeOnlyTheTarget() = runBlocking {
         val repository = DesktopRepository(newFile())
         val cafeId = repository.addWorkplace(workplace())
         val konbiniId = repository.addWorkplace(workplace(name = "コンビニ"))
@@ -100,7 +105,7 @@ class DesktopRepositoryTest {
     }
 
     @Test
-    fun importCsv_createsMissingWorkplacesCaseInsensitivelyAndReportsErrors() {
+    fun importCsv_createsMissingWorkplacesCaseInsensitivelyAndReportsErrors() = runBlocking {
         val file = newFile()
         val repository = DesktopRepository(file)
         val csv = listOf(
@@ -137,7 +142,7 @@ class DesktopRepositoryTest {
     }
 
     @Test
-    fun exportCsv_roundTripsAllShifts() {
+    fun exportCsv_roundTripsAllShifts() = runBlocking {
         val repository = DesktopRepository(newFile())
         val cafeId = repository.addWorkplace(workplace())
         repository.addShift(shift(cafeId, start = "09:00", end = "17:00", breakMinutes = 60))
@@ -166,7 +171,7 @@ class DesktopRepositoryTest {
     }
 
     @Test
-    fun corruptFile_isMovedAsideAndReported() {
+    fun corruptFile_isMovedAsideAndReported() = runBlocking {
         val file = newFile()
         Files.createDirectories(file.parent)
         Files.writeString(file, "{ not valid json", Charsets.UTF_8)
@@ -192,7 +197,7 @@ class DesktopRepositoryTest {
         "shop_id,shop_name,base_hourly_rate,night_premium_percent,transport_allowance,pay_period_close_day,color_argb,group_name"
 
     @Test
-    fun importCsv_shiftboard14Columns_createsWorkplacesAndImportsShifts() {
+    fun importCsv_shiftboard14Columns_createsWorkplacesAndImportsShifts() = runBlocking {
         val file = newFile()
         val repository = DesktopRepository(file)
         val csv = "\uFEFF" + listOf(
@@ -250,7 +255,7 @@ class DesktopRepositoryTest {
     }
 
     @Test
-    fun importCsv_workplaceCsv_createsAndUpdatesExistingWorkplacesByName() {
+    fun importCsv_workplaceCsv_createsAndUpdatesExistingWorkplacesByName() = runBlocking {
         val file = newFile()
         val repository = DesktopRepository(file)
         val cafeId = repository.addWorkplace(workplace(name = "カフェ", rate = 1200))
@@ -331,7 +336,7 @@ class DesktopRepositoryTest {
     }
 
     @Test
-    fun importCsv_workplaceCsv_reportsInvalidRowsAndStillAppliesValidRows() {
+    fun importCsv_workplaceCsv_reportsInvalidRowsAndStillAppliesValidRows() = runBlocking {
         val repository = DesktopRepository(newFile())
         val csv = listOf(
             "shop_name,base_hourly_rate,color_argb",
@@ -353,5 +358,64 @@ class DesktopRepositoryTest {
         assertEquals(true, result.errors[2].message.contains("カラー"))
         assertEquals(listOf("カフェ"), repository.data.value.workplaces.map { it.name })
         assertEquals(1300, repository.data.value.workplaces.single().baseHourlyRate)
+    }
+
+    @Test
+    fun concurrentAddShift_assignsUniqueIdsAndPersistsAllWithoutTempLeftovers() = runBlocking {
+        val file = newFile()
+        val repository = DesktopRepository(file)
+        val cafeId = repository.addWorkplace(workplace())
+        val ids = coroutineScope {
+            (1..50).map { async { repository.addShift(shift(cafeId)) } }.awaitAll()
+        }
+        assertEquals(50, ids.toSet().size)
+        assertEquals(50, repository.data.value.shifts.size)
+        val reloaded = DesktopRepository(file)
+        assertEquals(50, reloaded.data.value.shifts.size)
+        val leftovers = Files.list(file.parent).use { stream ->
+            stream.filter { it.fileName.toString().endsWith(".tmp") }.toList()
+        }
+        assertTrue(leftovers.isEmpty())
+    }
+
+    @Test
+    fun persistFailure_setsSaveErrorAndKeepsDataUnchanged() = runBlocking {
+        val blocker = tempFolder.root.toPath().resolve("blocker")
+        Files.writeString(blocker, "not a directory", Charsets.UTF_8)
+        val repository = DesktopRepository(blocker.resolve("data.json"))
+
+        assertThrows(RepositorySaveException::class.java) {
+            runBlocking { repository.addWorkplace(workplace()) }
+        }
+        assertNotNull(repository.saveError.value)
+        assertTrue(repository.data.value.workplaces.isEmpty())
+    }
+
+    @Test
+    fun exportCsv_sanitizesFormulaTriggersAndRoundTrips() = runBlocking {
+        val repository = DesktopRepository(newFile())
+        val workplaceId = repository.addWorkplace(workplace(name = "=危険な職場"))
+        repository.addShift(shift(workplaceId).copy(notes = "=1+1"))
+
+        val csv = repository.exportCsv()
+        assertTrue(csv.contains("'="))
+        assertTrue(csv.contains("'=危険な職場"))
+        assertTrue(csv.contains("'=1+1"))
+
+        val target = DesktopRepository(newFile("target2.json"))
+        val result = target.importCsv(csv)
+        assertEquals(1, result.importedCount)
+        assertEquals("=危険な職場", target.data.value.workplaces.single().name)
+        assertEquals("=1+1", target.data.value.shifts.single().notes)
+    }
+
+    @Test
+    fun importCsv_oversizedText_reportsErrorAndImportsNothing() = runBlocking {
+        val repository = DesktopRepository(newFile())
+        val result = repository.importCsv("x".repeat(ShiftCsv.MAX_CSV_BYTES + 1))
+        assertEquals(0, result.importedCount)
+        assertTrue(result.errors.any { it.message.contains("サイズ") })
+        assertTrue(repository.data.value.workplaces.isEmpty())
+        assertTrue(repository.data.value.shifts.isEmpty())
     }
 }

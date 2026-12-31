@@ -17,6 +17,7 @@ import com.terryblossom.openshiftboard.data.Palette
 import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
 import com.terryblossom.openshiftboard.model.ShiftRecord
 import com.terryblossom.openshiftboard.model.WorkplaceRecord
+import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
@@ -32,7 +33,7 @@ class DesktopAppUiTest {
     private fun repository(name: String) =
         DesktopRepository(tempFolder.root.toPath().resolve(name))
 
-    private fun seededRepository(name: String): Pair<DesktopRepository, LocalDate> {
+    private fun seededRepository(name: String): Pair<DesktopRepository, LocalDate> = runBlocking {
         val repository = repository(name)
         val today = LocalDate.now()
         val workplaceId = repository.addWorkplace(
@@ -52,7 +53,7 @@ class DesktopAppUiTest {
                 notes = "旧メモ",
             ),
         )
-        return repository to today
+        repository to today
     }
 
     @Test
@@ -218,13 +219,15 @@ class DesktopAppUiTest {
     fun invalidInput_showsErrorsWithoutSaving() = runDesktopComposeUiTest(width = 1180, height = 840) {
         val repository = repository("ui-invalid.json")
         val today = LocalDate.now()
-        val workplaceId = repository.addWorkplace(
-            WorkplaceRecord(
-                name = "カフェ",
-                colorArgb = Palette.placeColors.first(),
-                baseHourlyRate = 1200,
-            ),
-        )
+        val workplaceId = runBlocking {
+            repository.addWorkplace(
+                WorkplaceRecord(
+                    name = "カフェ",
+                    colorArgb = Palette.placeColors.first(),
+                    baseHourlyRate = 1200,
+                ),
+            )
+        }
         assertTrue(workplaceId > 0)
         setContent {
             OpenShiftBoardTheme(darkTheme = false) {

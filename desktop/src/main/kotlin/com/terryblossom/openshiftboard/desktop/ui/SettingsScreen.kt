@@ -42,6 +42,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.terryblossom.openshiftboard.data.CsvImportType
 import com.terryblossom.openshiftboard.data.ImportResult
+import com.terryblossom.openshiftboard.data.ShiftCsv
 import com.terryblossom.openshiftboard.desktop.BuildInfo
 import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
 import kotlinx.coroutines.Dispatchers
@@ -140,6 +141,11 @@ fun SettingsScreen(
                     if (file != null) {
                         scope.launch {
                             val result = runCatching {
+                                if (file.length() > ShiftCsv.MAX_CSV_BYTES) {
+                                    throw IllegalArgumentException(
+                                        "CSVサイズが上限（" + (ShiftCsv.MAX_CSV_BYTES / 1024 / 1024) + " MiB）を超えています",
+                                    )
+                                }
                                 val text = withContext(Dispatchers.IO) { file.readText(Charsets.UTF_8) }
                                 repository.importCsv(text)
                             }

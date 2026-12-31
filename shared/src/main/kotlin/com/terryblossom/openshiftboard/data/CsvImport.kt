@@ -214,7 +214,7 @@ object CsvImport {
                 continue
             }
 
-            val workplaceName = fields[workplaceIndex].trim()
+            val workplaceName = ShiftCsv.unsanitizeFormula(fields[workplaceIndex].trim())
             if (workplaceName.isEmpty()) {
                 errors.add(CsvRowError(record.line, "職場名が空です"))
                 continue
@@ -273,7 +273,7 @@ object CsvImport {
     private fun buildShiftboardNotes(fields: List<String>, columns: Map<ShiftCol, Int>): String =
         listOf(ShiftCol.SHIFT_NAME, ShiftCol.STATUS, ShiftCol.NOTES)
             .mapNotNull { col ->
-                columns[col]?.let { fields.getOrNull(it)?.trim() }?.takeIf { it.isNotEmpty() }
+                columns[col]?.let { fields.getOrNull(it)?.trim() }?.let { ShiftCsv.unsanitizeFormula(it) }?.takeIf { it.isNotEmpty() }
             }
             .joinToString(" / ")
 
@@ -305,7 +305,7 @@ object CsvImport {
             fun cell(col: WorkplaceCol): String =
                 columns[col]?.let { fields.getOrNull(it) }?.trim().orEmpty()
 
-            val name = cell(WorkplaceCol.NAME)
+            val name = ShiftCsv.unsanitizeFormula(cell(WorkplaceCol.NAME))
             if (name.isEmpty()) {
                 errors.add(CsvRowError(record.line, "職場名が空です"))
                 continue

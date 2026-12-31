@@ -34,6 +34,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -45,12 +46,15 @@ import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
 import com.terryblossom.openshiftboard.model.WorkplaceRecord
 import com.terryblossom.openshiftboard.ui.closeDayLabel
 import com.terryblossom.openshiftboard.ui.formatYen
+import kotlinx.coroutines.launch
 
 data class WorkplaceEditorTarget(val initial: WorkplaceRecord?)
 
 @Composable
 fun WorkplacesScreen(repository: DesktopRepository) {
     val data by repository.data.collectAsState()
+    val saveError by repository.saveError.collectAsState()
+    val scope = rememberCoroutineScope()
     var editorTarget by remember { mutableStateOf<WorkplaceEditorTarget?>(null) }
     var deleteTarget by remember { mutableStateOf<WorkplaceRecord?>(null) }
 
@@ -73,6 +77,16 @@ fun WorkplacesScreen(repository: DesktopRepository) {
                     Spacer(Modifier.width(6.dp))
                     Text("職場を追加")
                 }
+            }
+
+            if (saveError != null) {
+                Text(
+                    text = saveError!!,
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.error,
+                    modifier = Modifier.padding(horizontal = 24.dp),
+                )
+                Spacer(Modifier.height(8.dp))
             }
 
             if (data.workplaces.isEmpty()) {
@@ -106,10 +120,10 @@ fun WorkplacesScreen(repository: DesktopRepository) {
                     initial = target.initial,
                     onDismiss = { editorTarget = null },
                     onSave = { workplace ->
-                        if (target.initial == null) {
-                            repository.addWorkplace(workplace)
-                        } else {
-                            repository.updateWorkplace(workplace)
+                        scope.launch {
+                            runCatching {
+                                if (target.initial == null) repository.addWorkplace(workplace) else repository.updateWorkplace(workplace)
+                            }
                         }
                         editorTarget = null
                     },
@@ -122,7 +136,7 @@ fun WorkplacesScreen(repository: DesktopRepository) {
                 title = "職場を削除しますか？",
                 message = "「${workplace.name}」に登録されているシフトもすべて削除されます。この操作は元に戻せません。",
                 onConfirm = {
-                    repository.deleteWorkplace(workplace.id)
+                    scope.launch { runCatching { repository.deleteWorkplace(workplace.id) } }
                     deleteTarget = null
                 },
                 onDismiss = { deleteTarget = null },
