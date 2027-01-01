@@ -35,6 +35,7 @@ import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -73,6 +74,7 @@ fun <T> SelectorDropdown(
     enabled: Boolean = true,
     leadingColor: ((T) -> Color?)? = null,
     selectedLeadingColor: Color? = null,
+    testTag: String? = null,
 ) {
     var expanded by remember { mutableStateOf(false) }
     Box(modifier = modifier) {
@@ -83,7 +85,8 @@ fun <T> SelectorDropdown(
             modifier = Modifier
                 .fillMaxWidth()
                 .alpha(if (enabled) 1f else 0.5f)
-                .clickable(enabled = enabled) { expanded = true },
+                .clickable(enabled = enabled) { expanded = true }
+                .then(if (testTag != null) Modifier.testTag(testTag) else Modifier),
         ) {
             Row(
                 modifier = Modifier

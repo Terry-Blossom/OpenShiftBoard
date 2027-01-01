@@ -94,11 +94,44 @@ class DesktopRepository(private val file: Path) {
     var loadWarning: String? = null
         private set
 
+    /** 最後に読み書きした data.json の内容。別プロセスによる変更検出に使う。 */
+    private var lastSyncedBytes: ByteArray? = null
+
     init {
         load()
     }
 
     val dataFilePath: Path get() = file
+
+    /**
+     * 別プロセス（MCP サーバーなど）が data.json を書き換えていたら、ディスクの最新内容を読み直す。
+     *
+     * - ファイルが無ければ何もしない（メモリ上のデータを維持する）。
+     * - 最後に読み書きした内容とバイト列が同じなら再パースしない。
+     * - 再パースに成功したときだけ [data] を更新する。
+     * - 壊れていた場合はファイルを退避・変更せず、例外も投げずにメモリ上のデータを維持する。
+     */
+    @Synchronized
+    fun syncFromDisk(): DesktopData {
+        val current = _data.value
+        if (!Files.exists(file)) return current
+        val bytes = try {
+            Files.readAllBytes(file)
+        } catch (_: Exception) {
+            return current
+        }
+        if (lastSyncedBytes?.contentEquals(bytes) == true) return current
+        return try {
+            val stored = json.decodeFromString<StoredData>(String(bytes, Charsets.UTF_8))
+            val loaded = toDesktopData(stored)
+            lastSyncedBytes = bytes
+            _data.value = loaded
+            loaded
+        } catch (_: Exception) {
+            // 破損したファイルには触れず、メモリ上の既存データをそのまま使う。
+            current
+        }
+    }
 
     fun addWorkplace(workplace: WorkplaceRecord): Long {
         val current = _data.value
@@ -297,40 +330,46 @@ class DesktopRepository(private val file: Path) {
 
     private fun workplaceKey(name: String): String = name.trim().lowercase(Locale.ROOT)
 
+    @Synchronized
     private fun commit(newData: DesktopData) {
         persist(newData)
         _data.value = newData
     }
 
+    private fun toDesktopData(stored: StoredData): DesktopData = DesktopData(
+        workplaces = stored.workplaces.map {
+            WorkplaceRecord(
+                id = it.id,
+                name = it.name,
+                colorArgb = it.colorArgb,
+                baseHourlyRate = it.baseHourlyRate,
+                nightPremiumPercent = it.nightPremiumPercent,
+                transportAllowance = it.transportAllowance,
+                payPeriodCloseDay = it.payPeriodCloseDay,
+                sortOrder = it.sortOrder,
+            )
+        },
+        shifts = stored.shifts.map {
+            ShiftRecord(
+                id = it.id,
+                workplaceId = it.workplaceId,
+                dateEpochDay = it.dateEpochDay,
+                startMinute = it.startMinute,
+                endMinute = it.endMinute,
+                breakMinutes = it.breakMinutes,
+                notes = it.notes,
+            )
+        },
+    )
+
     private fun load() {
         if (!Files.exists(file)) return
         try {
-            val stored = json.decodeFromString<StoredData>(Files.readString(file, Charsets.UTF_8))
-            _data.value = DesktopData(
-                workplaces = stored.workplaces.map {
-                    WorkplaceRecord(
-                        id = it.id,
-                        name = it.name,
-                        colorArgb = it.colorArgb,
-                        baseHourlyRate = it.baseHourlyRate,
-                        nightPremiumPercent = it.nightPremiumPercent,
-                        transportAllowance = it.transportAllowance,
-                        payPeriodCloseDay = it.payPeriodCloseDay,
-                        sortOrder = it.sortOrder,
-                    )
-                },
-                shifts = stored.shifts.map {
-                    ShiftRecord(
-                        id = it.id,
-                        workplaceId = it.workplaceId,
-                        dateEpochDay = it.dateEpochDay,
-                        startMinute = it.startMinute,
-                        endMinute = it.endMinute,
-                        breakMinutes = it.breakMinutes,
-                        notes = it.notes,
-                    )
-                },
-            )
+            val bytes = Files.readAllBytes(file)
+            val stored = json.decodeFromString<StoredData>(String(bytes, Charsets.UTF_8))
+            val loaded = toDesktopData(stored)
+            lastSyncedBytes = bytes
+            _data.value = loaded
         } catch (error: Exception) {
             val backupName = "${file.fileName}.corrupt-${System.currentTimeMillis()}.bak"
             val backup = file.resolveSibling(backupName)
@@ -379,5 +418,7 @@ class DesktopRepository(private val file: Path) {
         } catch (_: IOException) {
             Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
         }
+        // 自分が書き出した内容は既知として記録し、次の syncFromDisk() で不要な再パースをしない。
+        lastSyncedBytes = payload.toByteArray(Charsets.UTF_8)
     }
 }

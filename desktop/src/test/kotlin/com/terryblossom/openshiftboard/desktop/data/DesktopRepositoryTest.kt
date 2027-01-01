@@ -354,4 +354,67 @@ class DesktopRepositoryTest {
         assertEquals(listOf("カフェ"), repository.data.value.workplaces.map { it.name })
         assertEquals(1300, repository.data.value.workplaces.single().baseHourlyRate)
     }
+
+    @Test
+    fun syncFromDisk_picksUpChangesWrittenByAnotherInstance() {
+        val file = newFile()
+        val gui = DesktopRepository(file)
+        val workplaceId = gui.addWorkplace(workplace())
+        gui.addShift(shift(workplaceId))
+
+        // 別インスタンス（MCP サーバー相当）が同じファイルへ追加する。
+        val other = DesktopRepository(file)
+        other.addShift(shift(workplaceId).copy(notes = "別プロセス追加"))
+
+        // syncFromDisk() を呼ぶまでは GUI 側のメモリは古いまま。
+        assertEquals(1, gui.data.value.shifts.size)
+
+        val synced = gui.syncFromDisk()
+        assertEquals(2, synced.shifts.size)
+        assertEquals(2, gui.data.value.shifts.size)
+        assertEquals(setOf("通常シフト", "別プロセス追加"), gui.data.value.shifts.map { it.notes }.toSet())
+    }
+
+    @Test
+    fun syncFromDisk_keepsMemoryWhenFileIsMissing() {
+        val file = newFile()
+        val repository = DesktopRepository(file)
+        val workplaceId = repository.addWorkplace(workplace())
+        repository.addShift(shift(workplaceId))
+        Files.delete(file)
+
+        val synced = repository.syncFromDisk()
+
+        assertEquals(1, synced.shifts.size)
+        assertEquals(1, repository.data.value.shifts.size)
+        assertFalse(Files.exists(file))
+    }
+
+    @Test
+    fun syncFromDisk_leavesCorruptFileUntouchedAndKeepsExistingMemoryData() {
+        val file = newFile()
+        val repository = DesktopRepository(file)
+        val workplaceId = repository.addWorkplace(workplace())
+        repository.addShift(shift(workplaceId))
+        val before = repository.data.value
+
+        val corrupt = "{ this is not valid json".toByteArray(Charsets.UTF_8)
+        Files.write(file, corrupt)
+
+        val synced = repository.syncFromDisk()
+
+        assertEquals(before, synced)
+        assertEquals(before, repository.data.value)
+        assertTrue(Files.exists(file))
+        assertTrue(Files.readAllBytes(file).contentEquals(corrupt))
+        val backups = Files.list(file.parent).use { stream ->
+            stream.filter { it.fileName.toString().contains(".corrupt-") }.toList()
+        }
+        assertTrue(backups.isEmpty())
+
+        // 壊れたファイルは次回の書き込みで正常な内容に置き換わる。
+        repository.addShift(shift(workplaceId).copy(notes = "復旧後"))
+        val reloaded = DesktopRepository(file)
+        assertEquals(2, reloaded.data.value.shifts.size)
+    }
 }
