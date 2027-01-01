@@ -206,8 +206,8 @@ class CalendarSyncService(
     }
 
     private suspend fun performSync(current: CalendarSyncSettings): CalendarSyncResult {
-        // main の DesktopRepository には syncFromDisk() がないため、現在のスナップショットを安全に参照する。
-        val data = repository.data.value
+        // 別プロセス（MCP サーバー）が追加・変更したシフトも反映できるよう、ディスクの最新内容を取り込んでから読む。
+        val data = repository.syncFromDisk()
         val probe = CalendarSyncPlanner.plan(data.shifts, data.workplaces, emptyList())
         var added = 0
         var skipped = 0

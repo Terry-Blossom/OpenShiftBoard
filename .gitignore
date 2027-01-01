@@ -6,3 +6,8 @@
 *.class
 .DS_Store
 Thumbs.db
+
+# Google カレンダー連携の秘密情報・ローカル設定（絶対にコミットしない）
+client_secret_*.json
+calendar-oauth-token.json
+calendar-sync.json

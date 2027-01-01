@@ -459,6 +459,46 @@ class CalendarSyncServiceTest {
     }
 
     @Test
+    fun transientRefreshError_keepsTokensAndErrorSoNextSyncCanRetry() {
+        val env = newEnv()
+        env.addShift(env.addWorkplace("カフェ"), jan10, 9 * 60, 17 * 60, "早番")
+        env.saveTokens(access = "old-access", refresh = "refresh-1", expiresAt = NOW_SECONDS - 10L)
+        env.enable()
+        env.transport.response = HttpTextResponse(503, """{"error":"temporarily_unavailable"}""")
+
+        val result = runBlocking { env.service.syncNow() }
+        assertFalse(result.isSuccess)
+        assertNotNull(result.error)
+        assertFalse(result.error!!.contains("再認証"))
+        assertEquals(1, env.transport.requests.size)
+        assertEquals(0, env.api.listCalls)
+        assertEquals(0, env.api.createCalls)
+
+        // invalid_grant 以外の更新エラーではトークンを破棄せず、エラーだけを記録する。
+        val kept = env.store.loadTokens()
+        assertNotNull(kept)
+        assertEquals("old-access", kept!!.accessToken)
+        assertEquals("refresh-1", kept.refreshToken)
+        val state = env.service.state.value
+        assertTrue(state.hasTokens)
+        assertEquals(CalendarSyncStatus.ERROR, state.status)
+        assertFalse(state.isSyncing)
+        assertNotNull(state.lastError)
+        assertNotNull(env.store.loadSettings().lastError)
+
+        // 次回の同期で再試行でき、成功すれば新しいアクセストークンに更新される。
+        env.transport.response = HttpTextResponse(
+            200,
+            """{"access_token":"refreshed-access","expires_in":3600,"scope":"https://www.googleapis.com/auth/calendar.events"}""",
+        )
+        val retry = runBlocking { env.service.syncNow() }
+        assertNull(retry.error)
+        assertEquals(1, retry.addedCount)
+        assertEquals("refreshed-access", env.store.loadTokens()!!.accessToken)
+        assertEquals(CalendarSyncStatus.CONNECTED, env.service.state.value.status)
+    }
+
+    @Test
     fun missingTokens_returnsJapaneseErrorWithoutNetwork() {
         val env = newEnv()
         env.addShift(env.addWorkplace("カフェ"), jan10, 9 * 60, 17 * 60, "早番")
@@ -650,6 +690,74 @@ class CalendarSyncServiceTest {
         }
         assertEquals(3, env.api.createCalls)
         assertEquals(1, env.api.listCalls)
+    }
+
+    @Test
+    fun shiftAddedByAnotherInstanceOnSameFile_isPickedUpBySync() {
+        val env = newEnv()
+        val cafe = env.addWorkplace("カフェ")
+        env.saveTokens()
+        env.enable()
+
+        // GUI 起動後に別インスタンス（MCP サーバー相当）が同じ data.json へシフトを追加する。
+        val mcpRepository = DesktopRepository(env.repository.dataFilePath)
+        val newShiftId = mcpRepository.addShift(
+            ShiftRecord(
+                workplaceId = cafe,
+                dateEpochDay = jan10.toEpochDay(),
+                startMinute = 9 * 60,
+                endMinute = 17 * 60,
+                breakMinutes = 0,
+                notes = "MCP追加",
+            ),
+        )
+        assertEquals(1L, newShiftId)
+        // GUI 側のメモリは同期するまで古いまま。
+        assertTrue(env.repository.data.value.shifts.isEmpty())
+
+        val result = runBlocking { env.service.syncNow() }
+        assertNull(result.error)
+        assertEquals(1, result.addedCount)
+        assertEquals(0, result.skippedCount)
+        assertEquals(1, env.api.createCalls)
+        val created = env.api.created.single()
+        assertEquals("カフェ", created.summary)
+        assertEquals("2027-01-10T09:00:00+09:00", created.startDateTime)
+        assertEquals("2027-01-10T17:00:00+09:00", created.endDateTime)
+        assertEquals("MCP追加", created.description)
+        // 同期後は GUI 側のメモリもディスクの最新内容に追いついている。
+        assertEquals(1, env.repository.data.value.shifts.size)
+        assertEquals("MCP追加", env.repository.data.value.shifts.single().notes)
+    }
+
+    @Test
+    fun secondShiftAddedByAnotherInstance_afterFirstSync_isAlsoPickedUpWithoutDuplicates() {
+        val env = newEnv()
+        val cafe = env.addWorkplace("カフェ")
+        env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "早番")
+        env.saveTokens()
+        env.enable()
+        assertEquals(1, runBlocking { env.service.syncNow() }.addedCount)
+
+        val mcpRepository = DesktopRepository(env.repository.dataFilePath)
+        mcpRepository.addShift(
+            ShiftRecord(
+                workplaceId = cafe,
+                dateEpochDay = jan11.toEpochDay(),
+                startMinute = 18 * 60,
+                endMinute = 22 * 60,
+                breakMinutes = 0,
+                notes = "MCP遅番",
+            ),
+        )
+
+        val result = runBlocking { env.service.syncNow() }
+        assertNull(result.error)
+        assertEquals(1, result.addedCount)
+        assertEquals(1, result.skippedCount)
+        assertEquals(2, env.api.created.size)
+        assertEquals("MCP遅番", env.api.created.last().description)
+        assertEquals("2027-01-11T18:00:00+09:00", env.api.created.last().startDateTime)
     }
 
     private companion object {

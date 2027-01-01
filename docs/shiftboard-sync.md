@@ -182,6 +182,7 @@ OpenShiftBoard のシフトを Google カレンダーへ予定として追加す
 | `desktop/.../calendar/GoogleOAuthClient.kt` | PKCE 生成、認証 URL 構築、`LoopbackReceiver`（`127.0.0.1:0`・`/callback`・180 秒タイムアウト）、認可コード交換・リフレッシュ、HTTP 抽象化 `OAuthHttpTransport` |
 | `desktop/.../calendar/GoogleCalendarApiClient.kt` | `CalendarApiClient` インターフェースと `HttpGoogleCalendarApiClient`（`GET /calendars/{id}/events` のページネーション、`POST /calendars/{id}/events`） |
 | `desktop/.../calendar/CalendarSyncService.kt` | `Mutex` 排他、無効時の通信ゼロ、トークン更新、差分適用、結果永続化、`StateFlow` 更新、自動反映スケジューラ、`OAuthTokenProvider` |
+| `desktop/.../data/DesktopRepository.kt` | `syncFromDisk()`（別プロセスが書き込んだ `data.json` との差分があるときだけ再パースして `data` を更新。ファイル欠落・破損時はメモリを維持） |
 | `desktop/.../ui/SettingsScreen.kt` | 「Google カレンダー連携」セクション（状態・クライアント設定・連携／解除・今すぐ反映・自動反映） |
 | `desktop/.../ui/DesktopApp.kt` | `CalendarSyncService` の生成とライフサイクル（起動時／定期スケジューラ、`onDispose` で `stop()`） |
 | `desktop/.../ui/FileDialogs.kt` | `client_secret_*.json` 選択ダイアログ |
@@ -193,9 +194,9 @@ OpenShiftBoard のシフトを Google カレンダーへ予定として追加す
 
 1. `Mutex.withLock` で同期を排他する（スケジューラと手動実行が重なっても二重登録しない）。
 2. `enabled == false` なら通信ゼロで「無効」エラーを返す。クライアント ID／シークレット未入力・トークン未保存もそれぞれ日本語エラーを返し、ネットワークには出ない。
-3. `repository.data.value` から最新の職場・シフトを取得する（main の `DesktopRepository` には `syncFromDisk()` がないため。PR #4 取り込み後は必要に応じて `syncFromDisk()` に置き換え可能）。
+3. `repository.syncFromDisk()` で `data.json` の最新内容を取り込み、最新の職場・シフトを取得する。GUI 起動後に別プロセス（MCP サーバー）が追加・変更したシフトもここで反映される。`syncFromDisk()` は、ファイルが無ければメモリ上のデータを維持し、最後に読み書きした内容とバイト列が同じなら再パースしない。壊れた JSON はファイルを退避・変更せず、例外も投げずにメモリ上の既存データを維持する。
 4. `CalendarSyncPlanner.plan(shifts, workplaces, emptyList())` で対象シフトの有無と取得期間 `timeMin` / `timeMax` を得る。対象が 0 件なら API を呼ばず「追加 0 件 / スキップ 0 件」で成功記録する。
-5. `OAuthTokenProvider.validAccessToken` でアクセストークンを取得する。有効期限の 60 秒前から `refresh_token` で更新し、更新結果を保存する（応答に `refresh_token` が無ければ既存値を維持）。`invalid_grant`（その他の更新エラーも含む）ではトークンを破棄して再認証を促す日本語エラーを記録する。
+5. `OAuthTokenProvider.validAccessToken` でアクセストークンを取得する。有効期限の 60 秒前から `refresh_token` で更新し、更新結果を保存する（応答に `refresh_token` が無ければ既存値を維持）。`invalid_grant` のときだけトークンを破棄して再認証を促す日本語エラーを記録する。それ以外の更新エラー（一時的な通信障害・HTTP 5xx など）ではトークンを保持したままエラーを返し、次回の同期で再試行できる。
 6. `listEvents` で対象期間の既存予定を取得する（`singleEvents=true&maxResults=2500&timeMin=...&timeMax=...`、`nextPageToken` で全ページ）。
 7. `CalendarSyncPlanner.plan(shifts, workplaces, existing)` で `toCreate` と `skippedCount` を算出し、`toCreate` だけを `createEvent`（POST）する。
 8. 成功時は `lastSyncedAtEpochMs`・`lastSyncSummary`（`追加 N 件 / スキップ M 件`）・`lastError = null` を `calendar-sync.json` に保存し、`StateFlow` を更新する。失敗時は `lastError` を保存する。途中失敗しても次回は作成済みをスキップして残りだけ追加する（冪等）。
@@ -251,7 +252,8 @@ OpenShiftBoard のシフトを Google カレンダーへ予定として追加す
 
 - `shared`: `CalendarSyncPlannerTest` — 通常・翌日跨ぎ・メモ有無・職場削除済み除外・NFKC/trim 正規化一致・オフセット違い同一時刻・終日/キャンセル無視・バッチ内重複・冪等性・期間範囲・0 件時 null。
 - `desktop`: `CalendarSyncStoreTest` — 既定オフ、設定／トークンの保存・再読込・削除、破損時フォールバック、アトミック上書き、`client_secret_*.json`（installed / web / 不正 JSON / 欠落）。
-- `desktop`: `CalendarSyncServiceTest` — 無効時通信ゼロ（手動・スケジューラ）、初回全件 POST、2 回目全件スキップ、新規シフトの差分追加、API エラー記録と回復、途中失敗後の冪等回復、期限切れリフレッシュ、有効トークン非更新、`invalid_grant` でトークン破棄と再認証メッセージ、トークン欠落、認証情報欠落、HTTP 401 で無効化、0 件成功、職場削除済み除外、状態遷移と連携解除、設定正規化、起動時スケジューラの 1 回実行と停止、設定変更後の再スケジュールで起動時同期を繰り返さないこと。
+- `desktop`: `DesktopRepositoryTest` のうち `syncFromDisk` 関連 — 別インスタンス（MCP 相当）が書いた `data.json` の取り込み、ファイル欠落時にメモリ維持、破損ファイルを退避・変更せずメモリ維持。
+- `desktop`: `CalendarSyncServiceTest` — 無効時通信ゼロ（手動・スケジューラ）、初回全件 POST、2 回目全件スキップ、新規シフトの差分追加、別インスタンス（MCP 相当）が同じ `data.json` に追加したシフトを `syncNow()` が POST すること（初回・同期後の追加）、API エラー記録と回復、途中失敗後の冪等回復、期限切れリフレッシュ、有効トークン非更新、`invalid_grant` でトークン破棄と再認証メッセージ、`invalid_grant` 以外の更新エラーではトークン保持、トークン欠落、認証情報欠落、HTTP 401 で無効化、0 件成功、職場削除済み除外、状態遷移と連携解除、設定正規化、起動時スケジューラの 1 回実行と停止、設定変更後の再スケジュールで起動時同期を繰り返さないこと。
 - `desktop`: `GoogleOAuthClientTest` — PKCE 生成・S256、認証 URL パラメータ、コード交換・リフレッシュ、`invalid_grant`、ループバック受信（成功・state 不一致拒否・access_denied・タイムアウト）、ループバック経由の authorize 一連の流れ。
 - `desktop`: `GoogleCalendarApiClientTest` — ページネーションと予定解析、カレンダー ID エンコード、POST 本文、空説明の省略、401/403/500 の例外、更新・削除メソッドを持たないこと。
 - `desktop`: `DesktopAppUiTest` — 「Google カレンダー連携」セクションの表示、既定オフ、有効化・クライアント設定保存・未認証エラー表示・起動時自動反映・定期間隔選択・無効化の永続化。
