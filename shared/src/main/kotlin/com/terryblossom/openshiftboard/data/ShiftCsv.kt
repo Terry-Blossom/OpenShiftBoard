@@ -80,7 +80,7 @@ object ShiftCsv {
 
             val date = runCatching { LocalDate.parse(fields[0].trim()) }.getOrNull()
             if (date == null) {
-                errors.add(CsvRowError(record.line, "日付が不正です（yyyy-MM-dd）: ${fields[0]}"))
+                errors.add(CsvRowError(record.line, "日付が不正です（yyyy-MM-dd）"))
                 continue
             }
 
@@ -92,13 +92,13 @@ object ShiftCsv {
 
             val start = ShiftTime.parseClock(fields[2])
             if (start == null) {
-                errors.add(CsvRowError(record.line, "開始時刻が不正です（HH:mm）: ${fields[2]}"))
+                errors.add(CsvRowError(record.line, "開始時刻が不正です（HH:mm）"))
                 continue
             }
 
             val end = ShiftTime.parseClock(fields[3])
             if (end == null) {
-                errors.add(CsvRowError(record.line, "終了時刻が不正です（HH:mm）: ${fields[3]}"))
+                errors.add(CsvRowError(record.line, "終了時刻が不正です（HH:mm）"))
                 continue
             }
 
@@ -109,7 +109,7 @@ object ShiftCsv {
 
             val breakMinutes = fields[4].trim().toIntOrNull()
             if (breakMinutes == null || breakMinutes < 0) {
-                errors.add(CsvRowError(record.line, "休憩時間が不正です: ${fields[4]}"))
+                errors.add(CsvRowError(record.line, "休憩時間が不正です（0以上の整数）"))
                 continue
             }
 

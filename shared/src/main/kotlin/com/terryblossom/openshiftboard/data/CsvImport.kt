@@ -211,7 +211,7 @@ object CsvImport {
             val dateText = fields[dateIndex].trim()
             val date = runCatching { LocalDate.parse(dateText) }.getOrNull()
             if (date == null) {
-                errors.add(CsvRowError(record.line, "日付が不正です（yyyy-MM-dd）: $dateText"))
+                errors.add(CsvRowError(record.line, "日付が不正です（yyyy-MM-dd）"))
                 continue
             }
 
@@ -229,14 +229,14 @@ object CsvImport {
             val startText = fields[startIndex]
             val start = ShiftTime.parseClock(startText)
             if (start == null) {
-                errors.add(CsvRowError(record.line, "開始時刻が不正です（HH:mm）: $startText"))
+                errors.add(CsvRowError(record.line, "開始時刻が不正です（HH:mm）"))
                 continue
             }
 
             val endText = fields[endIndex]
             val end = ShiftTime.parseClock(endText)
             if (end == null) {
-                errors.add(CsvRowError(record.line, "終了時刻が不正です（HH:mm）: $endText"))
+                errors.add(CsvRowError(record.line, "終了時刻が不正です（HH:mm）"))
                 continue
             }
 
@@ -248,7 +248,7 @@ object CsvImport {
             val breakText = breakIndex?.let { fields[it].trim() } ?: ""
             val breakMinutes = if (breakText.isEmpty()) 0 else parseWholeNumber(breakText)
             if (breakMinutes == null || breakMinutes < 0) {
-                errors.add(CsvRowError(record.line, "休憩時間が不正です: $breakText"))
+                errors.add(CsvRowError(record.line, "休憩時間が不正です（0以上の整数）"))
                 continue
             }
 
@@ -338,19 +338,19 @@ object CsvImport {
 
             try {
                 val baseHourlyRate = parseOptionalInt(baseText, "基本時給")?.also {
-                    if (it < 0) throw CsvFieldException("基本時給は0以上の整数で入力してください: $baseText")
+                    if (it < 0) throw CsvFieldException("基本時給は0以上の整数で入力してください")
                 }
                 val nightPremiumPercent = parseOptionalInt(nightText, "深夜割増率")?.also {
-                    if (it !in 0..100) throw CsvFieldException("深夜割増率は0〜100の整数で入力してください: $nightText")
+                    if (it !in 0..100) throw CsvFieldException("深夜割増率は0〜100の整数で入力してください")
                 }
                 val transportAllowance = parseOptionalInt(transportText, "交通費")?.also {
-                    if (it < 0) throw CsvFieldException("交通費は0以上の整数で入力してください: $transportText")
+                    if (it < 0) throw CsvFieldException("交通費は0以上の整数で入力してください")
                 }
                 val payPeriodCloseDay = parseOptionalInt(closeText, "締め日")?.coerceIn(1, 31)
                 val colorArgb = if (colorText.isEmpty()) {
                     null
                 } else {
-                    parseColorArgb(colorText) ?: throw CsvFieldException("カラーが不正です（ARGB整数 または #RRGGBB / #AARRGGBB）: $colorText")
+                    parseColorArgb(colorText) ?: throw CsvFieldException("カラーが不正です（ARGB整数 または #RRGGBB / #AARRGGBB）")
                 }
 
                 rows.add(
@@ -375,7 +375,7 @@ object CsvImport {
 
     private fun parseOptionalInt(text: String, label: String): Int? {
         if (text.isEmpty()) return null
-        return parseWholeNumber(text) ?: throw CsvFieldException("${label}が不正です: $text")
+        return parseWholeNumber(text) ?: throw CsvFieldException("${label}が不正です（整数）")
     }
 
     /** 整数文字列を読む。`1200.0` のような整数値の小数表記も受け付ける。 */

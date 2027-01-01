@@ -15,6 +15,7 @@ import kotlinx.serialization.json.longOrNull
 import kotlinx.serialization.json.put
 import kotlinx.serialization.json.putJsonArray
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.time.LocalDate
@@ -26,8 +27,16 @@ class McpToolException(message: String) : Exception(message)
 /**
  * OpenShiftBoard の MCP ツール実装。
  * DesktopRepository を介してローカル JSON データを読み書きし、GUI と同じ検証を行う。
+ *
+ * CSV のファイル入出力は [allowedCsvDir]（既定は `--data-dir` 配下の `csv` サブディレクトリ）内の
+ * `.csv` ファイルだけを許可し、ディレクトリ外・`..`・シンボリックリンク・10 MiB 超を拒否する。
  */
-class McpToolHandler(private val repository: DesktopRepository) {
+class McpToolHandler(
+    private val repository: DesktopRepository,
+    private val allowedCsvDir: Path = defaultCsvDir(repository.dataFilePath),
+) {
+    private val csvRoot: Path = allowedCsvDir.toAbsolutePath().normalize()
+
     fun call(name: String, arguments: JsonObject): JsonObject = when (name) {
         "list_workplaces" -> listWorkplaces(arguments)
         "create_workplace" -> createWorkplace(arguments)
@@ -45,6 +54,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
 
     private fun listWorkplaces(arguments: JsonObject): JsonObject {
         arguments.ensureOnly()
+        repository.syncFromDisk()
         return buildJsonObject {
             putJsonArray("workplaces") {
                 repository.data.value.workplaces.forEach { add(it.toJson()) }
@@ -56,6 +66,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
         arguments.ensureOnly(
             "name", "color", "baseHourlyRate", "nightPremiumPercent", "transportAllowance", "payPeriodCloseDay",
         )
+        repository.syncFromDisk()
         val name = (arguments.stringValue("name") ?: throw McpToolException("name は必須です")).trim()
         validateWorkplaceName(name)
         val color = arguments.stringValue("color")?.let { parseColor(it) }
@@ -84,6 +95,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
         arguments.ensureOnly(
             "id", "name", "color", "baseHourlyRate", "nightPremiumPercent", "transportAllowance", "payPeriodCloseDay",
         )
+        repository.syncFromDisk()
         val id = arguments.requiredLong("id")
         val existing = requireWorkplace(id)
         val name = arguments.stringValue("name")?.trim()?.also { validateWorkplaceName(it) } ?: existing.name
@@ -108,6 +120,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
 
     private fun deleteWorkplace(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("id")
+        repository.syncFromDisk()
         val id = arguments.requiredLong("id")
         requireWorkplace(id)
         val deletedShiftCount = repository.data.value.shifts.count { it.workplaceId == id }
@@ -121,6 +134,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
 
     private fun listShifts(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("yearMonth", "workplaceId")
+        repository.syncFromDisk()
         val yearMonth = arguments.stringValue("yearMonth")?.let { parseYearMonth(it) }
         val workplaceId = arguments.longValue("workplaceId")
         if (workplaceId != null) requireWorkplace(workplaceId)
@@ -138,6 +152,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
 
     private fun createShift(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("workplaceId", "date", "start", "end", "breakMinutes", "notes")
+        repository.syncFromDisk()
         val workplaceId = arguments.requiredLong("workplaceId")
         val workplace = requireWorkplace(workplaceId)
         val date = parseDate(arguments.stringValue("date") ?: throw McpToolException("date は必須です"))
@@ -163,6 +178,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
 
     private fun updateShift(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("id", "workplaceId", "date", "start", "end", "breakMinutes", "notes")
+        repository.syncFromDisk()
         val id = arguments.requiredLong("id")
         val existing = repository.data.value.shifts.firstOrNull { it.id == id }
             ?: throw McpToolException("シフトが見つかりません: id=$id")
@@ -189,6 +205,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
 
     private fun deleteShift(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("id")
+        repository.syncFromDisk()
         val id = arguments.requiredLong("id")
         val existing = repository.data.value.shifts.firstOrNull { it.id == id }
             ?: throw McpToolException("シフトが見つかりません: id=$id")
@@ -201,6 +218,7 @@ class McpToolHandler(private val repository: DesktopRepository) {
 
     private fun getSalarySummary(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("yearMonth", "workplaceId")
+        repository.syncFromDisk()
         val yearMonth = arguments.stringValue("yearMonth")?.let { parseYearMonth(it) }
         val workplaceId = arguments.longValue("workplaceId")
         if (workplaceId != null) requireWorkplace(workplaceId)
@@ -245,14 +263,13 @@ class McpToolHandler(private val repository: DesktopRepository) {
     private fun exportCsv(arguments: JsonObject): JsonObject {
         arguments.ensureOnly("path")
         val pathText = arguments.stringValue("path")
+        repository.syncFromDisk()
         val csv = repository.exportCsv()
         val shiftCount = repository.data.value.shifts.size
         var writtenPath: String? = null
         if (pathText != null) {
-            if (pathText.isBlank()) throw McpToolException("path が空です")
-            val path = resolvePath(pathText)
+            val path = prepareExportPath(pathText)
             try {
-                path.parent?.let { Files.createDirectories(it) }
                 Files.writeString(path, csv, Charsets.UTF_8)
             } catch (error: Exception) {
                 throw McpToolException("CSV の書き出しに失敗しました: ${error.message ?: "不明なエラー"}")
@@ -276,7 +293,14 @@ class McpToolHandler(private val repository: DesktopRepository) {
         if (csvText != null && pathText != null) {
             throw McpToolException("csv と path はどちらか一方のみ指定してください")
         }
-        val text = if (csvText != null) csvText else readCsvFile(pathText ?: "")
+        val text = if (csvText != null) {
+            if (csvText.toByteArray(Charsets.UTF_8).size > MAX_CSV_BYTES) {
+                throw McpToolException("csv が大きすぎます（上限 10 MiB）")
+            }
+            csvText
+        } else {
+            readCsvFile(pathText ?: "")
+        }
         val result = repository.importCsv(text)
         return buildJsonObject {
             put("importType", result.importType.name.lowercase(Locale.ROOT))
@@ -298,13 +322,157 @@ class McpToolHandler(private val repository: DesktopRepository) {
     }
 
     private fun readCsvFile(pathText: String): String {
-        if (pathText.isBlank()) throw McpToolException("path が空です")
-        val path = resolvePath(pathText)
+        val path = resolveImportPath(pathText)
+        val size = try {
+            Files.size(path)
+        } catch (error: Exception) {
+            throw McpToolException("CSV ファイルを読み込めませんでした: ${error.message ?: "不明なエラー"}")
+        }
+        if (size > MAX_CSV_BYTES) {
+            throw McpToolException("CSV ファイルが大きすぎます（上限 10 MiB）")
+        }
         return try {
             Files.readString(path, Charsets.UTF_8)
         } catch (error: Exception) {
             throw McpToolException("CSV ファイルを読み込めませんでした: ${error.message ?: "不明なエラー"}")
         }
+    }
+
+    /**
+     * path 文字列を検証し、許可ディレクトリ配下の正規化済み絶対パスを返す。
+     * 拡張子（.csv）・空のファイル名・`..` 要素・許可ディレクトリ外を拒否する。
+     */
+    private fun validatedCsvTarget(text: String): Path {
+        if (text.isBlank()) throw McpToolException("path が空です")
+        if (text.endsWith("/") || text.endsWith("\\")) {
+            throw McpToolException("path にはファイルを指定してください（ディレクトリは指定できません）")
+        }
+        val raw = try {
+            Paths.get(text)
+        } catch (_: Exception) {
+            throw McpToolException("path が不正です")
+        }
+        for (part in raw) {
+            if (part.toString() == "..") throw McpToolException("path に .. は使用できません（許可ディレクトリ外へは移動できません）")
+        }
+        val fileName = raw.fileName?.toString()
+            ?: throw McpToolException("path にはファイル名を指定してください")
+        val lowerName = fileName.lowercase(Locale.ROOT)
+        if (!lowerName.endsWith(".csv") || fileName.length <= CSV_EXTENSION.length || fileName.dropLast(CSV_EXTENSION.length).isBlank()) {
+            throw McpToolException("path は拡張子 .csv のファイル名を指定してください")
+        }
+        val resolved = if (raw.isAbsolute) raw.normalize() else csvRoot.resolve(raw).normalize()
+        if (resolved == csvRoot || !resolved.startsWith(csvRoot)) {
+            throw McpToolException("path はデータフォルダの csv サブディレクトリ内を指定してください")
+        }
+        return resolved
+    }
+
+    /**
+     * 書き出し先を検証する。許可ディレクトリを作成し、途中の既存ディレクトリと対象ファイルに
+     * シンボリックリンクがないことを確認したうえで、書き出し可能なパスを返す。
+     */
+    private fun prepareExportPath(text: String): Path {
+        val target = validatedCsvTarget(text)
+        try {
+            Files.createDirectories(csvRoot)
+        } catch (error: Exception) {
+            throw McpToolException("CSV 保存先フォルダを作成できませんでした: ${error.message ?: "不明なエラー"}")
+        }
+        if (!Files.isDirectory(csvRoot, LinkOption.NOFOLLOW_LINKS)) {
+            throw McpToolException("CSV 保存先がディレクトリではありません")
+        }
+        val realRoot = try {
+            csvRoot.toRealPath()
+        } catch (error: Exception) {
+            throw McpToolException("CSV 保存先フォルダを開けませんでした: ${error.message ?: "不明なエラー"}")
+        }
+        val segments = csvRoot.relativize(target).map { it.toString() }
+        var current = realRoot
+        for (index in 0 until segments.size - 1) {
+            current = current.resolve(segments[index])
+            if (Files.isSymbolicLink(current)) {
+                throw McpToolException("path にシンボリックリンクは使用できません")
+            }
+            if (Files.exists(current, LinkOption.NOFOLLOW_LINKS) && !Files.isDirectory(current, LinkOption.NOFOLLOW_LINKS)) {
+                throw McpToolException("path の途中にディレクトリでないものがあります")
+            }
+            try {
+                Files.createDirectories(current)
+            } catch (error: Exception) {
+                throw McpToolException("保存先のフォルダを作成できませんでした: ${error.message ?: "不明なエラー"}")
+            }
+            val realCurrent = try {
+                current.toRealPath()
+            } catch (error: Exception) {
+                throw McpToolException("保存先のフォルダを開けませんでした: ${error.message ?: "不明なエラー"}")
+            }
+            if (realCurrent == realRoot || !realCurrent.startsWith(realRoot)) {
+                throw McpToolException("path はデータフォルダの csv サブディレクトリ内を指定してください")
+            }
+        }
+        val leaf = current.resolve(segments.last())
+        if (Files.isSymbolicLink(leaf)) {
+            throw McpToolException("path に対象ファイルのシンボリックリンクは使用できません")
+        }
+        if (Files.exists(leaf, LinkOption.NOFOLLOW_LINKS)) {
+            if (!Files.isRegularFile(leaf, LinkOption.NOFOLLOW_LINKS)) {
+                throw McpToolException("path には通常のファイルを指定してください")
+            }
+            val realLeaf = try {
+                leaf.toRealPath()
+            } catch (error: Exception) {
+                throw McpToolException("CSV の書き出し先を開けませんでした: ${error.message ?: "不明なエラー"}")
+            }
+            if (!realLeaf.startsWith(realRoot) || realLeaf == realRoot) {
+                throw McpToolException("path はデータフォルダの csv サブディレクトリ内を指定してください")
+            }
+        }
+        return leaf
+    }
+
+    /**
+     * 読み込み元を検証する。許可ディレクトリが存在しなければ失敗。
+     * 途中のディレクトリ・対象ファイルのシンボリックリンクを拒否し、
+     * toRealPath() が許可ディレクトリ配下の通常ファイルであることを確認する。
+     */
+    private fun resolveImportPath(text: String): Path {
+        val target = validatedCsvTarget(text)
+        if (!Files.isDirectory(csvRoot)) {
+            throw McpToolException("CSV フォルダが存在しないため読み込めません（データフォルダの csv サブディレクトリが必要です）")
+        }
+        val realRoot = try {
+            csvRoot.toRealPath()
+        } catch (error: Exception) {
+            throw McpToolException("CSV フォルダを開けませんでした: ${error.message ?: "不明なエラー"}")
+        }
+        val segments = csvRoot.relativize(target).map { it.toString() }
+        var current = realRoot
+        for (index in 0 until segments.size - 1) {
+            current = current.resolve(segments[index])
+            if (Files.isSymbolicLink(current)) {
+                throw McpToolException("path にシンボリックリンクは使用できません")
+            }
+        }
+        val candidate = current.resolve(segments.last())
+        if (Files.isSymbolicLink(candidate)) {
+            throw McpToolException("path に対象ファイルのシンボリックリンクは使用できません")
+        }
+        if (!Files.exists(candidate, LinkOption.NOFOLLOW_LINKS)) {
+            throw McpToolException("CSV ファイルを読み込めませんでした（ファイルが存在しません）")
+        }
+        val realPath = try {
+            candidate.toRealPath()
+        } catch (error: Exception) {
+            throw McpToolException("CSV ファイルを読み込めませんでした: ${error.message ?: "不明なエラー"}")
+        }
+        if (realPath == realRoot || !realPath.startsWith(realRoot)) {
+            throw McpToolException("path はデータフォルダの csv サブディレクトリ内を指定してください")
+        }
+        if (!Files.isRegularFile(realPath, LinkOption.NOFOLLOW_LINKS)) {
+            throw McpToolException("path には通常のファイルを指定してください")
+        }
+        return realPath
     }
 
     private fun filterShifts(yearMonth: YearMonth?, workplaceId: Long?): List<ShiftRecord> {
@@ -372,12 +540,6 @@ class McpToolHandler(private val repository: DesktopRepository) {
         return if (hex.length == 6) (0xFF000000L or value).toInt() else value.toInt()
     }
 
-    private fun resolvePath(text: String): Path = try {
-        Paths.get(text).toAbsolutePath().normalize()
-    } catch (error: Exception) {
-        throw McpToolException("path が不正です: ${error.message ?: "不明なエラー"}")
-    }
-
     private fun colorHex(argb: Int): String = String.format(Locale.ROOT, "#%06X", argb and 0xFFFFFF)
 
     private fun WorkplaceRecord.toJson(): JsonObject = buildJsonObject {
@@ -407,6 +569,17 @@ class McpToolHandler(private val repository: DesktopRepository) {
             put("nightMinutes", pay.nightMinutes)
             put("estimatedPay", pay.total)
         }
+    }
+
+    companion object {
+        /** import_csv で読み込める CSV の上限（10 MiB）。 */
+        const val MAX_CSV_BYTES: Long = 10L * 1024 * 1024
+        private const val CSV_EXTENSION = ".csv"
+
+        /** `--data-dir` 配下の `csv` サブディレクトリ。 */
+        fun defaultCsvDir(dataFilePath: Path): Path =
+            dataFilePath.toAbsolutePath().normalize().parent?.resolve("csv")
+                ?: Paths.get("csv").toAbsolutePath().normalize()
     }
 }
 

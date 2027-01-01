@@ -141,7 +141,14 @@ object McpToolSchemas {
                 description = "すべてのシフトを CSV（UTF-8 BOM付き・CRLF、ヘッダー: date,workplace,start,end,break_minutes,notes）として書き出します。" +
                     "path を指定するとファイルにも保存します。",
                 properties = buildJsonObject {
-                    put("path", stringProperty("保存先ファイルパス（省略時は CSV 文字列のみ返す）"))
+                    put(
+                        "path",
+                        stringProperty(
+                            "保存先ファイルパス（省略時は CSV 文字列のみ返す）。" +
+                                "データフォルダ配下の csv サブディレクトリ内の .csv ファイルのみ指定可能で、" +
+                                "相対パスは csv サブディレクトリ基準で解決される",
+                        ),
+                    )
                 },
             ),
         )
@@ -155,8 +162,15 @@ object McpToolSchemas {
                     "シフトCSVでは未登録の職場を自動作成し、勤務先CSVでは同名の既存職場を更新します（空欄の列は既存値・既定値を維持）。" +
                     "不正な行は行番号付きの errors として返ります。csv または path のどちらか一方を指定してください。",
                 properties = buildJsonObject {
-                    put("csv", stringProperty("CSV 文字列"))
-                    put("path", stringProperty("CSV ファイルのパス（UTF-8）"))
+                    put("csv", stringProperty("CSV 文字列（UTF-8 で 10 MiB まで）"))
+                    put(
+                        "path",
+                        stringProperty(
+                            "CSV ファイルのパス（UTF-8、10 MiB まで）。" +
+                                "データフォルダ配下の csv サブディレクトリ内の .csv ファイルのみ指定可能で、" +
+                                "相対パスは csv サブディレクトリ基準で解決される",
+                        ),
+                    )
                 },
             ),
         )
