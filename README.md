@@ -342,7 +342,7 @@ Windows では `gradlew.bat` を使用してください。
 - `shared`: `SalaryCalculatorTest`（13件）— 通常・深夜・翌日跨ぎ・休憩・端数丸め・交通費・月次集計・職場別内訳
 - `shared`: `ShiftTimeTest`（4件）— 時刻計算・表示フォーマット・パース
 - `shared`: `ShiftCsvTest`（11件）— エンコード／デコード、クォート・カンマ・改行・BOM・CRLF、ヘッダー有無、不正行の行番号報告、ラウンドトリップ
-- `shared`: `CsvImportTest`（15件）— 6列シフト CSV の維持、シフトボード14列シフト CSV、勤務先 CSV、ヘッダー揺れ・別名・余剰列・空欄、カラー変換、不正行の行番号報告
+- `shared`: `CsvImportTest`（18件）— 6列シフト CSV の維持、シフトボード14列シフト CSV、勤務先 CSV、ヘッダー揺れ・別名・余剰列・空欄、カラー変換、不正行の行番号報告
 - `shared`: `CalendarSyncPlannerTest`（13件）— 通常・翌日跨ぎ、メモあり／なし、職場削除済みの除外、NFKC・trim の正規化一致、オフセット違い（`Z` vs `+09:00`）の同一時刻、終日・キャンセル予定の無視、同バッチ内重複、冪等性、対象期間の範囲、0 件時の null
 - `desktop`: `DesktopRepositoryTest`（9件）— JSON 永続化・再読込・更新／削除・職場削除のカスケード・CSV インポート／エクスポート・勤務先 CSV の作成／更新・破損ファイルの退避
 - `desktop`: `McpServerTest`（10件）— `initialize` のプロトコル交渉、通知・エラー応答、`tools/list` の11ツール定義、職場 CRUD、シフト CRUD・フィルタ・検証、職場削除カスケード、給与集計、CSV 入出力（勤務先 CSV を含む）、stdio の改行区切り処理
