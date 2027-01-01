@@ -26,3 +26,13 @@ fun chooseCsvOpenFile(): File? {
     val name = dialog.file ?: return null
     return File(directory, name)
 }
+
+/** Google Cloud Console からダウンロードした OAuth クライアント JSON（client_secret_*.json）を選ぶ。 */
+fun chooseClientSecretJsonFile(): File? {
+    val dialog = FileDialog(null as Frame?, "OAuth クライアント JSON を選択", FileDialog.LOAD)
+    dialog.setFilenameFilter { _, name -> name.endsWith(".json", ignoreCase = true) }
+    dialog.isVisible = true
+    val directory = dialog.directory ?: return null
+    val name = dialog.file ?: return null
+    return File(directory, name)
+}

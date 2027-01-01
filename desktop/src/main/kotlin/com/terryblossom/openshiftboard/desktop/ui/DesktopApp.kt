@@ -21,6 +21,9 @@ import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -29,6 +32,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.unit.dp
+import com.terryblossom.openshiftboard.desktop.calendar.CalendarSyncService
 import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
 
 private enum class DesktopTab(val label: String, val icon: ImageVector) {
@@ -39,7 +43,28 @@ private enum class DesktopTab(val label: String, val icon: ImageVector) {
 }
 
 @Composable
-fun DesktopApp(repository: DesktopRepository) {
+fun DesktopApp(
+    repository: DesktopRepository,
+    calendarService: CalendarSyncService? = null,
+) {
+    val service = remember(repository, calendarService) {
+        calendarService ?: CalendarSyncService.createDefault(repository)
+    }
+    val calendarSettings by service.settings.collectAsState()
+
+    // 起動時 1 回・定期の自動反映。既定はオフで、無効のあいだはスケジューラ自体を開始しない（通信ゼロ）。
+    LaunchedEffect(
+        service,
+        calendarSettings.enabled,
+        calendarSettings.autoSyncOnStartup,
+        calendarSettings.autoSyncIntervalMinutes,
+    ) {
+        service.startScheduler()
+    }
+    DisposableEffect(service) {
+        onDispose { service.stop() }
+    }
+
     var tab by remember { mutableStateOf(DesktopTab.CALENDAR) }
 
     Row(Modifier.fillMaxSize().background(MaterialTheme.colorScheme.background)) {
@@ -85,6 +110,7 @@ fun DesktopApp(repository: DesktopRepository) {
                 DesktopTab.WORKPLACES -> WorkplacesScreen(repository = repository)
                 DesktopTab.SETTINGS -> SettingsScreen(
                     repository = repository,
+                    calendarService = service,
                     onOpenWorkplaces = { tab = DesktopTab.WORKPLACES },
                 )
             }

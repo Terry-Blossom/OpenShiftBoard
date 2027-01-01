@@ -14,10 +14,12 @@ import com.terryblossom.openshiftboard.data.CsvFormat
 import com.terryblossom.openshiftboard.data.CsvRowError
 import com.terryblossom.openshiftboard.data.ImportResult
 import com.terryblossom.openshiftboard.data.Palette
+import com.terryblossom.openshiftboard.desktop.calendar.CalendarSyncStore
 import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
 import com.terryblossom.openshiftboard.model.ShiftRecord
 import com.terryblossom.openshiftboard.model.WorkplaceRecord
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -120,10 +122,10 @@ class DesktopAppUiTest {
         waitForIdle()
         onNodeWithText("CSVエクスポート").assertExists()
         onNodeWithText("CSVインポート").assertExists()
-        onNodeWithText("v0.2.0").assertExists()
+        onNodeWithText("v0.2.1").assertExists()
         onNodeWithText("AI連携（MCP）").assertExists()
         onNodeWithText("OpenShiftBoard.exe --mcp").assertExists()
-        onNodeWithText("同期設計（docs/shiftboard-sync.md）").performClick()
+        onNodeWithText("同期設計（docs/shiftboard-sync.md）").performScrollTo().performClick()
         waitForIdle()
         onNodeWithText("1. 現状（MVP スコープ）").assertExists()
     }
@@ -250,5 +252,87 @@ class DesktopAppUiTest {
         waitForIdle()
         onNodeWithText("休憩時間は勤務時間（8時間）より短くしてください").assertExists()
         assertTrue(repository.data.value.shifts.isEmpty())
+    }
+
+    // ---- v0.2.1: 設定画面の「Google カレンダー連携」 ----
+
+    @Test
+    fun calendarSyncSettings_showsDisabledByDefaultAndPersistsToggles() = runDesktopComposeUiTest(width = 1180, height = 1000) {
+        val repository = repository("ui-calendar-sync.json")
+        val store = CalendarSyncStore.forDataFile(repository.dataFilePath)
+        setContent {
+            OpenShiftBoardTheme(darkTheme = false) {
+                DesktopApp(repository)
+            }
+        }
+        waitForIdle()
+        onNodeWithText("設定").performClick()
+        waitForIdle()
+
+        // セクションと操作部品が表示される
+        assertTrue(onAllNodesWithText("Google カレンダー連携").fetchSemanticsNodes().isNotEmpty())
+        onNodeWithText("今すぐ反映").assertExists()
+        onNodeWithText("Google アカウントで連携").assertExists()
+        onNodeWithText("連携を解除").assertExists()
+        onNodeWithText("client_secret.json を読み込む").assertExists()
+        assertTrue(onAllNodesWithText("無効").fetchSemanticsNodes().isNotEmpty())
+
+        // 既定はオフ（設定ファイルも既定値のまま）
+        assertFalse(store.loadSettings().enabled)
+        assertFalse(store.loadSettings().autoSyncOnStartup)
+        assertEquals(0, store.loadSettings().autoSyncIntervalMinutes)
+
+        // 連携を有効にすると保存され、認証情報が無いので状態は「未設定」
+        onNodeWithTag("calendar_sync_enabled_switch").performScrollTo().performClick()
+        waitForIdle()
+        assertTrue(store.loadSettings().enabled)
+        assertTrue(onAllNodesWithText("未設定").fetchSemanticsNodes().isNotEmpty())
+
+        // クライアント ID / シークレット（マスク入力）/ カレンダー ID を保存
+        onNodeWithTag("calendar_sync_client_id").performScrollTo().performTextInput("cid-123")
+        onNodeWithTag("calendar_sync_client_secret").performScrollTo().performTextInput("secret-456")
+        onNodeWithTag("calendar_sync_calendar_id").performScrollTo().performTextClearance()
+        onNodeWithTag("calendar_sync_calendar_id").performTextInput("otetcham@gmail.com")
+        onNodeWithTag("calendar_sync_save").performScrollTo().performClick()
+        waitForIdle()
+        assertEquals("cid-123", store.loadSettings().clientId)
+        assertEquals("secret-456", store.loadSettings().clientSecret)
+        assertEquals("otetcham@gmail.com", store.loadSettings().calendarId)
+        assertTrue(onAllNodesWithText("未認証").fetchSemanticsNodes().isNotEmpty())
+
+        // 起動時に自動反映スイッチ
+        onNodeWithTag("calendar_sync_autostart_switch").performScrollTo().performClick()
+        waitForIdle()
+        assertTrue(store.loadSettings().autoSyncOnStartup)
+
+        // 定期自動反映の間隔（オフ / 15分 / 30分 / 60分 / 6時間）
+        assertTrue(onAllNodesWithText("オフ").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(onAllNodesWithText("30分").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(onAllNodesWithText("60分").fetchSemanticsNodes().isNotEmpty())
+        assertTrue(onAllNodesWithText("6時間").fetchSemanticsNodes().isNotEmpty())
+        onNodeWithTag("calendar_sync_interval_15").performScrollTo().performClick()
+        waitForIdle()
+        assertEquals(15, store.loadSettings().autoSyncIntervalMinutes)
+        onNodeWithTag("calendar_sync_interval_360").performScrollTo().performClick()
+        waitForIdle()
+        assertEquals(360, store.loadSettings().autoSyncIntervalMinutes)
+        onNodeWithTag("calendar_sync_interval_0").performScrollTo().performClick()
+        waitForIdle()
+        assertEquals(0, store.loadSettings().autoSyncIntervalMinutes)
+
+        // 未認証のまま「今すぐ反映」→ 通信せずにエラーを表示する（スナックバーが操作部品に重ならないよう最後に行う）
+        onNodeWithTag("calendar_sync_sync_now").performScrollTo().performClick()
+        waitUntil(timeoutMillis = 5_000L) {
+            onAllNodesWithText("Google アカウントと連携されていません", substring = true)
+                .fetchSemanticsNodes().isNotEmpty()
+        }
+        assertTrue(store.loadSettings().lastError!!.contains("連携されていません"))
+        assertTrue(onAllNodesWithText("未認証").fetchSemanticsNodes().isNotEmpty())
+
+        // 連携を無効に戻すと状態は「無効」
+        onNodeWithTag("calendar_sync_enabled_switch").performScrollTo().performClick()
+        waitForIdle()
+        assertFalse(store.loadSettings().enabled)
+        assertTrue(onAllNodesWithText("無効").fetchSemanticsNodes().isNotEmpty())
     }
 }
