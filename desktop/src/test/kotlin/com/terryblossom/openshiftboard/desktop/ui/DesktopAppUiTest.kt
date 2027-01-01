@@ -18,6 +18,7 @@ import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
 import com.terryblossom.openshiftboard.model.ShiftRecord
 import com.terryblossom.openshiftboard.model.WorkplaceRecord
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -250,5 +251,72 @@ class DesktopAppUiTest {
         waitForIdle()
         onNodeWithText("休憩時間は勤務時間（8時間）より短くしてください").assertExists()
         assertTrue(repository.data.value.shifts.isEmpty())
+    }
+
+    // ---- Issue #2: 外部プロセス（MCP 相当）の data.json 更新を WatchService で UI に反映する ----
+
+    private fun watchThreadsAlive(): List<Thread> =
+        Thread.getAllStackTraces().keys.filter { it.name == "openshiftboard-data-watch" && it.isAlive }
+
+    @Test
+    fun externalDataFileChangeIsReflectedInUi() = runDesktopComposeUiTest(width = 1180, height = 840) {
+        val file = tempFolder.root.toPath().resolve("ui-external.json")
+        val repository = DesktopRepository(file)
+        setContent {
+            OpenShiftBoardTheme(darkTheme = false) {
+                DesktopApp(repository)
+            }
+        }
+        waitForIdle()
+        onNodeWithText("0時間 ・ 0シフト").assertExists()
+
+        // 別インスタンス（MCP サーバーと GUI の同時起動相当）が data.json を更新する
+        val external = DesktopRepository(file)
+        val today = LocalDate.now()
+        val workplaceId = external.addWorkplace(
+            WorkplaceRecord(
+                name = "カフェ",
+                colorArgb = Palette.placeColors.first(),
+                baseHourlyRate = 1200,
+                transportAllowance = 500,
+            ),
+        )
+        external.addShift(
+            ShiftRecord(
+                workplaceId = workplaceId,
+                dateEpochDay = today.toEpochDay(),
+                startMinute = 9 * 60,
+                endMinute = 17 * 60,
+                breakMinutes = 60,
+                notes = "外部更新",
+            ),
+        )
+
+        waitUntil(timeoutMillis = 10_000) {
+            onAllNodesWithText("7時間 ・ 1シフト").fetchSemanticsNodes().isNotEmpty()
+        }
+        onNodeWithText("¥8,900").assertExists()
+        assertEquals(1, repository.data.value.shifts.size)
+        assertEquals("外部更新", repository.data.value.shifts.single().notes)
+    }
+
+    @Test
+    fun dataFileWatcher_stopsWhenUiIsDisposed() {
+        runDesktopComposeUiTest(width = 800, height = 600) {
+            val repository = repository("ui-watch-dispose.json")
+            setContent {
+                OpenShiftBoardTheme(darkTheme = false) {
+                    DesktopApp(repository)
+                }
+            }
+            waitForIdle()
+            assertTrue("watch thread should be running while UI is mounted", watchThreadsAlive().isNotEmpty())
+        }
+        val deadline = System.currentTimeMillis() + 5_000L
+        while (watchThreadsAlive().isNotEmpty() && System.currentTimeMillis() < deadline) {
+            Thread.sleep(50L)
+        }
+        assertTrue("watch thread should stop after dispose", watchThreadsAlive().isEmpty())
+        assertFalse(watchThreadsAlive().any { it.isAlive })
     }
 }

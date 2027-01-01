@@ -16,6 +16,8 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.nio.file.Files
 import java.time.LocalDate
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.streams.toList
 
 class DesktopRepositoryTest {
@@ -52,6 +54,9 @@ class DesktopRepositoryTest {
         assertTrue(repository.data.value.workplaces.isEmpty())
         assertTrue(repository.data.value.shifts.isEmpty())
         assertFalse(Files.exists(file))
+        // 初期化時に不要なフォルダ・ロックファイルを作らない
+        assertFalse(Files.exists(file.parent))
+        assertFalse(Files.exists(file.resolveSibling("${file.fileName}.lock")))
     }
 
     @Test
@@ -353,5 +358,198 @@ class DesktopRepositoryTest {
         assertEquals(true, result.errors[2].message.contains("カラー"))
         assertEquals(listOf("カフェ"), repository.data.value.workplaces.map { it.name })
         assertEquals(1300, repository.data.value.workplaces.single().baseHourlyRate)
+    }
+
+    // ---- Issue #2: 複数インスタンス（GUI と MCP の同時起動相当）の相互保存・並列更新・syncFromDisk ----
+
+    @Test
+    fun twoInstances_interleavedMutationsReloadBeforeWriteAndKeepAllChanges() {
+        val file = newFile("shared.json")
+        val gui = DesktopRepository(file)
+        val mcp = DesktopRepository(file)
+
+        val guiWorkplace = gui.addWorkplace(workplace(name = "カフェ"))
+        assertEquals(1L, guiWorkplace)
+
+        // mcp はファイルが作られる前に起動した（知らない）状態で追加する
+        val mcpWorkplace = mcp.addWorkplace(workplace(name = "コンビニ", rate = 1500))
+        assertEquals(2L, mcpWorkplace)
+        assertEquals(listOf("カフェ", "コンビニ"), mcp.data.value.workplaces.map { it.name })
+
+        // gui は mcp の追加を知らないまま shift を追加するが、mcp の職場や ID は失われない
+        val guiShift = gui.addShift(shift(guiWorkplace))
+        val mcpShift = mcp.addShift(shift(mcpWorkplace, start = "22:00", end = "05:00", breakMinutes = 0))
+        assertEquals(1L, guiShift)
+        assertEquals(2L, mcpShift)
+
+        // 片方の workplace 更新が、もう片方の別レコードへの更新を消さない
+        gui.updateWorkplace(gui.data.value.workplaces.first { it.id == guiWorkplace }.copy(baseHourlyRate = 1300))
+        mcp.updateWorkplace(mcp.data.value.workplaces.first { it.id == mcpWorkplace }.copy(baseHourlyRate = 1600))
+        // 削除も最新のディスク状態に対して適用される
+        mcp.deleteShift(guiShift)
+        gui.addWorkplace(workplace(name = "書店", rate = 1100))
+
+        val fresh = DesktopRepository(file)
+        assertEquals(listOf("カフェ", "コンビニ", "書店"), fresh.data.value.workplaces.map { it.name })
+        assertEquals(listOf(1L, 2L, 3L), fresh.data.value.workplaces.map { it.id })
+        assertEquals(1300, fresh.data.value.workplaces.first { it.id == 1L }.baseHourlyRate)
+        assertEquals(1600, fresh.data.value.workplaces.first { it.id == 2L }.baseHourlyRate)
+        assertEquals(listOf(2L), fresh.data.value.shifts.map { it.id })
+        assertEquals(mcpWorkplace, fresh.data.value.shifts.single().workplaceId)
+        assertEquals(fresh.data.value, gui.syncFromDisk())
+        assertEquals(fresh.data.value, mcp.syncFromDisk())
+        assertEquals(fresh.data.value, gui.data.value)
+        assertEquals(fresh.data.value, mcp.data.value)
+    }
+
+    @Test
+    fun twoInstances_parallelUpdatesDoNotLoseDataOrCollideIds() {
+        val file = newFile("parallel.json")
+        val anchorId = DesktopRepository(file).addWorkplace(workplace(name = "本店"))
+        assertEquals(1L, anchorId)
+
+        val instances = listOf(DesktopRepository(file), DesktopRepository(file))
+        val iterations = 20
+        val start = CountDownLatch(1)
+        val failure = AtomicReference<Throwable?>(null)
+        val threads = listOf("A", "B").mapIndexed { index, prefix ->
+            val repo = instances[index]
+            Thread({
+                try {
+                    start.await()
+                    repeat(iterations) { i ->
+                        val workplaceId = repo.addWorkplace(workplace(name = "$prefix-$i", rate = 1000 + i))
+                        repo.addShift(shift(workplaceId).copy(notes = "$prefix-$i"))
+                        if (i % 5 == 0) {
+                            val current = repo.data.value.workplaces.first { it.id == workplaceId }
+                            repo.updateWorkplace(current.copy(baseHourlyRate = 2000 + i))
+                        }
+                    }
+                } catch (error: Throwable) {
+                    failure.compareAndSet(null, error)
+                }
+            }, "repo-worker-$prefix").apply { isDaemon = true }
+        }
+        threads.forEach { it.start() }
+        start.countDown()
+        threads.forEach { it.join(60_000L) }
+        threads.forEach { assertFalse("worker did not finish", it.isAlive) }
+        failure.get()?.let { throw AssertionError("parallel update failed", it) }
+
+        val fresh = DesktopRepository(file)
+        val workplaces = fresh.data.value.workplaces
+        val shifts = fresh.data.value.shifts
+        assertEquals(1 + 2 * iterations, workplaces.size)
+        assertEquals(2 * iterations, shifts.size)
+        assertEquals((1L..workplaces.size.toLong()).toList(), workplaces.map { it.id }.sorted())
+        assertEquals(workplaces.map { it.id }.toSet().size, workplaces.size)
+        assertEquals((1L..shifts.size.toLong()).toList(), shifts.map { it.id }.sorted())
+        assertEquals(shifts.map { it.id }.toSet().size, shifts.size)
+        assertEquals(
+            (listOf("本店") + (0 until iterations).flatMap { listOf("A-$it", "B-$it") }).toSet(),
+            workplaces.map { it.name }.toSet(),
+        )
+        // 各スレッドが追加したシフトはすべて対応する職場を指している
+        val workplaceIds = workplaces.map { it.id }.toSet()
+        assertTrue(shifts.all { it.workplaceId in workplaceIds })
+        assertEquals(iterations, shifts.count { it.notes.startsWith("A-") })
+        assertEquals(iterations, shifts.count { it.notes.startsWith("B-") })
+        // 5 回ごとの workplace 更新も失われていない
+        listOf("A", "B").forEach { prefix ->
+            (0 until iterations step 5).forEach { i ->
+                val updated = workplaces.first { it.name == "$prefix-$i" }
+                assertEquals(2000 + i, updated.baseHourlyRate)
+            }
+        }
+        assertEquals(fresh.data.value, instances[0].syncFromDisk())
+        assertEquals(fresh.data.value, instances[1].syncFromDisk())
+    }
+
+    @Test
+    fun syncFromDisk_picksUpExternalWritesAndExternalDeletion() {
+        val file = newFile("sync.json")
+        val gui = DesktopRepository(file)
+        val other = DesktopRepository(file)
+
+        assertTrue(gui.data.value.workplaces.isEmpty())
+        val id = other.addWorkplace(workplace(name = "カフェ"))
+        val synced = gui.syncFromDisk()
+        assertEquals(listOf("カフェ"), synced.workplaces.map { it.name })
+        assertEquals(synced, gui.data.value)
+
+        other.addShift(shift(id))
+        val synced2 = gui.syncFromDisk()
+        assertEquals(1, synced2.shifts.size)
+        assertEquals(1L, synced2.shifts.single().id)
+
+        // 外部削除は空データとして反映される
+        Files.delete(file)
+        val synced3 = gui.syncFromDisk()
+        assertTrue(synced3.workplaces.isEmpty())
+        assertTrue(synced3.shifts.isEmpty())
+        assertTrue(gui.data.value.workplaces.isEmpty())
+
+        // 削除後の追加は id を 1 から再採番し、ファイルを再作成する（他インスタンスの残像を混ぜない）
+        val newId = gui.addWorkplace(workplace(name = "書店"))
+        assertEquals(1L, newId)
+        assertTrue(Files.exists(file))
+        val fresh = DesktopRepository(file)
+        assertEquals(listOf("書店"), fresh.data.value.workplaces.map { it.name })
+        assertTrue(fresh.data.value.shifts.isEmpty())
+    }
+
+    @Test
+    fun updateAgainstExternallyCorruptedFile_throwsWithoutOverwritingOrBackingUp() {
+        val file = newFile("corrupt-external.json")
+        val writer = DesktopRepository(file)
+        writer.addWorkplace(workplace())
+        val gui = DesktopRepository(file)
+
+        Files.writeString(file, "{ broken outside edit", Charsets.UTF_8)
+        val error = runCatching { gui.addWorkplace(workplace(name = "コンビニ")) }.exceptionOrNull()
+        assertTrue("expected DataFileCorruptedException but was $error", error is DataFileCorruptedException)
+        assertEquals("{ broken outside edit", Files.readString(file, Charsets.UTF_8))
+        val backups = Files.list(file.parent).use { stream ->
+            stream.filter { it.fileName.toString().contains(".corrupt-") }.toList()
+        }
+        assertTrue(backups.isEmpty())
+        // メモリ上の表示データは壊さない
+        assertEquals(listOf("カフェ"), gui.data.value.workplaces.map { it.name })
+
+        // 参照系の syncFromDisk も破損ファイルを読めば例外を投げ、ファイルは変更しない
+        val syncError = runCatching { gui.syncFromDisk() }.exceptionOrNull()
+        assertTrue("expected DataFileCorruptedException but was $syncError", syncError is DataFileCorruptedException)
+        assertEquals("{ broken outside edit", Files.readString(file, Charsets.UTF_8))
+        val backupsAfterSync = Files.list(file.parent).use { stream ->
+            stream.filter { it.fileName.toString().contains(".corrupt-") }.toList()
+        }
+        assertTrue(backupsAfterSync.isEmpty())
+    }
+
+    @Test
+    fun persist_usesUniqueTempFileAndCleansUp() {
+        val file = newFile("temp.json")
+        val repository = DesktopRepository(file)
+        repository.addWorkplace(workplace())
+
+        // 旧実装が固定名で使っていた data.json.tmp を先に置いておく
+        val legacyTemp = file.resolveSibling("${file.fileName}.tmp")
+        Files.writeString(legacyTemp, "sentinel", Charsets.UTF_8)
+
+        repository.addWorkplace(workplace(name = "コンビニ"))
+        repository.updateWorkplace(repository.data.value.workplaces.first().copy(baseHourlyRate = 1400))
+
+        // 固定名の一時ファイルには触れず、一意な一時ファイルも残さない
+        assertEquals("sentinel", Files.readString(legacyTemp, Charsets.UTF_8))
+        val leftovers = Files.list(file.parent).use { stream ->
+            stream.filter {
+                val name = it.fileName.toString()
+                name != legacyTemp.fileName.toString() && name != file.fileName.toString() && !name.endsWith(".lock")
+            }.toList()
+        }
+        assertTrue("unexpected leftover files: $leftovers", leftovers.isEmpty())
+        val fresh = DesktopRepository(file)
+        assertEquals(listOf("カフェ", "コンビニ"), fresh.data.value.workplaces.map { it.name })
+        assertEquals(1400, fresh.data.value.workplaces.first().baseHourlyRate)
     }
 }

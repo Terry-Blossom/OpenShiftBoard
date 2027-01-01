@@ -15,12 +15,17 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.channels.FileLock
+import java.nio.channels.OverlappingFileLockException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
 import java.nio.file.StandardCopyOption
+import java.nio.file.StandardOpenOption
 import java.time.LocalDate
 import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 
 object DesktopPaths {
     private const val DATA_DIR_PROPERTY = "openshiftboard.dataDir"
@@ -77,9 +82,16 @@ data class DesktopData(
     val shifts: List<ShiftRecord> = emptyList(),
 )
 
+/** 更新時の再読込で data.json が破損していたことを示す例外。元のファイルは変更しない。 */
+class DataFileCorruptedException(message: String) : Exception(message)
+
 /**
  * デスクトップ版のローカル保存（JSON ファイル）とシフト・職場操作。
- * 変更のたびに同じフォルダの一時ファイル経由でアトミックに書き出す。
+ *
+ * - すべての書き込みは JVM 内の排他（[inProcessLock]）と OS プロセス間の排他（`data.json.lock`）で直列化する。
+ * - 書き込みの前にディスクの `data.json` を再読込し（Read-Modify-Write）、GUI と MCP の同時起動でも
+ *   片方の変更が上書き消失しないようにする。
+ * - 書き出しは一意な一時ファイル経由でアトミックに置き換える。
  */
 class DesktopRepository(private val file: Path) {
     private val json = Json {
@@ -88,11 +100,20 @@ class DesktopRepository(private val file: Path) {
         ignoreUnknownKeys = true
     }
 
+    /** OS プロセス間の排他ロックに使うファイル（data.json と同じディレクトリ）。 */
+    private val lockFile: Path = file.resolveSibling("${file.fileName}.lock")
+
+    /** 同じファイルを扱う全インスタンス・全スレッドで共有するプロセス内ロック。 */
+    private val inProcessLock: Any = inProcessLocks.computeIfAbsent(lockKey(file)) { Any() }
+
     private val _data = MutableStateFlow(DesktopData())
     val data: StateFlow<DesktopData> = _data.asStateFlow()
 
     var loadWarning: String? = null
         private set
+
+    /** 最後に読み込み／書き込みした data.json のバイト列。外部プロセスによる変更検知に使う。 */
+    private var lastSyncedBytes: ByteArray? = null
 
     init {
         load()
@@ -100,26 +121,29 @@ class DesktopRepository(private val file: Path) {
 
     val dataFilePath: Path get() = file
 
-    fun addWorkplace(workplace: WorkplaceRecord): Long {
+    fun addWorkplace(workplace: WorkplaceRecord): Long = withExclusiveLock {
+        reloadIfChangedLocked()
         val current = _data.value
         val id = (current.workplaces.maxOfOrNull { it.id } ?: 0L) + 1L
         val saved = workplace.copy(
             id = id,
             sortOrder = current.workplaces.size,
         )
-        commit(current.copy(workplaces = current.workplaces + saved))
-        return id
+        commitLocked(current.copy(workplaces = current.workplaces + saved))
+        id
     }
 
-    fun updateWorkplace(workplace: WorkplaceRecord) {
+    fun updateWorkplace(workplace: WorkplaceRecord) = withExclusiveLock {
+        reloadIfChangedLocked()
         val current = _data.value
         val updated = current.workplaces.map { if (it.id == workplace.id) workplace else it }
-        commit(current.copy(workplaces = updated))
+        commitLocked(current.copy(workplaces = updated))
     }
 
-    fun deleteWorkplace(workplaceId: Long) {
+    fun deleteWorkplace(workplaceId: Long) = withExclusiveLock {
+        reloadIfChangedLocked()
         val current = _data.value
-        commit(
+        commitLocked(
             current.copy(
                 workplaces = current.workplaces.filterNot { it.id == workplaceId },
                 shifts = current.shifts.filterNot { it.workplaceId == workplaceId },
@@ -127,23 +151,38 @@ class DesktopRepository(private val file: Path) {
         )
     }
 
-    fun addShift(shift: ShiftRecord): Long {
+    fun addShift(shift: ShiftRecord): Long = withExclusiveLock {
+        reloadIfChangedLocked()
         val current = _data.value
         val id = (current.shifts.maxOfOrNull { it.id } ?: 0L) + 1L
         val saved = shift.copy(id = id)
-        commit(current.copy(shifts = current.shifts + saved))
-        return id
+        commitLocked(current.copy(shifts = current.shifts + saved))
+        id
     }
 
-    fun updateShift(shift: ShiftRecord) {
+    fun updateShift(shift: ShiftRecord) = withExclusiveLock {
+        reloadIfChangedLocked()
         val current = _data.value
         val updated = current.shifts.map { if (it.id == shift.id) shift else it }
-        commit(current.copy(shifts = updated))
+        commitLocked(current.copy(shifts = updated))
     }
 
-    fun deleteShift(shiftId: Long) {
+    fun deleteShift(shiftId: Long) = withExclusiveLock {
+        reloadIfChangedLocked()
         val current = _data.value
-        commit(current.copy(shifts = current.shifts.filterNot { it.id == shiftId }))
+        commitLocked(current.copy(shifts = current.shifts.filterNot { it.id == shiftId }))
+    }
+
+    /**
+     * ロックを取得してディスク上の data.json の変更を反映し、最新のデータを返す。
+     * 外部プロセス（MCP サーバーなど）が保存した内容を参照する前に呼ぶ。
+     */
+    fun syncFromDisk(): DesktopData {
+        if (lastSyncedBytes == null && !Files.exists(file)) return _data.value
+        return withExclusiveLock {
+            reloadIfChangedLocked()
+            _data.value
+        }
     }
 
     fun exportCsv(): String {
@@ -171,13 +210,17 @@ class DesktopRepository(private val file: Path) {
      * - 勤務先 CSV（shiftboard_workplaces_*.csv）: 同名の既存職場は設定を更新し、なければ作成する
      */
     fun importCsv(text: String): ImportResult {
-        return when (val parsed = CsvImport.parse(text)) {
-            is ParsedCsvImport.Shifts -> importShifts(parsed)
-            is ParsedCsvImport.Workplaces -> importWorkplaces(parsed)
+        val parsed = CsvImport.parse(text)
+        return withExclusiveLock {
+            reloadIfChangedLocked()
+            when (parsed) {
+                is ParsedCsvImport.Shifts -> importShiftsLocked(parsed)
+                is ParsedCsvImport.Workplaces -> importWorkplacesLocked(parsed)
+            }
         }
     }
 
-    private fun importShifts(parsed: ParsedCsvImport.Shifts): ImportResult {
+    private fun importShiftsLocked(parsed: ParsedCsvImport.Shifts): ImportResult {
         val current = _data.value
         val workplaces = current.workplaces.toMutableList()
         val shifts = current.shifts.toMutableList()
@@ -223,7 +266,7 @@ class DesktopRepository(private val file: Path) {
         }
 
         if (importedCount > 0) {
-            commit(DesktopData(workplaces = workplaces.toList(), shifts = shifts.toList()))
+            commitLocked(DesktopData(workplaces = workplaces.toList(), shifts = shifts.toList()))
         }
 
         return ImportResult(
@@ -235,7 +278,7 @@ class DesktopRepository(private val file: Path) {
         )
     }
 
-    private fun importWorkplaces(parsed: ParsedCsvImport.Workplaces): ImportResult {
+    private fun importWorkplacesLocked(parsed: ParsedCsvImport.Workplaces): ImportResult {
         val current = _data.value
         val workplaces = current.workplaces.toMutableList()
         val workplacesByName = workplaces.associateBy { workplaceKey(it.name) }.toMutableMap()
@@ -283,7 +326,7 @@ class DesktopRepository(private val file: Path) {
         }
 
         if (changed) {
-            commit(current.copy(workplaces = workplaces.toList()))
+            commitLocked(current.copy(workplaces = workplaces.toList()))
         }
 
         return ImportResult(
@@ -297,40 +340,79 @@ class DesktopRepository(private val file: Path) {
 
     private fun workplaceKey(name: String): String = name.trim().lowercase(Locale.ROOT)
 
-    private fun commit(newData: DesktopData) {
-        persist(newData)
+    // ---- 排他制御 ----
+
+    private fun <T> withExclusiveLock(block: () -> T): T = synchronized(inProcessLock) {
+        val parent = file.toAbsolutePath().normalize().parent
+        if (parent != null) Files.createDirectories(parent)
+        FileChannel.open(lockFile, StandardOpenOption.CREATE, StandardOpenOption.WRITE).use { channel ->
+            val lock = acquireOsLock(channel)
+            try {
+                block()
+            } finally {
+                runCatching { lock.release() }
+            }
+        }
+    }
+
+    private fun acquireOsLock(channel: FileChannel): FileLock {
+        var attempts = 0
+        while (true) {
+            try {
+                return channel.lock()
+            } catch (error: OverlappingFileLockException) {
+                // 通常は inProcessLock により起きない。別クラスローダー等で重なった場合のみ短時間待って再試行する。
+                attempts++
+                if (attempts >= MAX_LOCK_ATTEMPTS) {
+                    throw IOException("データファイルのロックを取得できませんでした", error)
+                }
+                Thread.sleep(LOCK_RETRY_MILLIS)
+            }
+        }
+    }
+
+    // ---- 再読込・保存 ----
+
+    /**
+     * ロック保持中に呼ぶ。ディスク上の data.json が最後の読み書きから変わっていれば読み直す。
+     * 外部で削除されていれば空データへ戻す。破損ファイルには触らず例外を送出する。
+     */
+    private fun reloadIfChangedLocked() {
+        if (!Files.exists(file)) {
+            if (lastSyncedBytes != null) {
+                lastSyncedBytes = null
+                _data.value = DesktopData()
+            }
+            return
+        }
+        val bytes = try {
+            Files.readAllBytes(file)
+        } catch (error: IOException) {
+            throw IOException("保存データを読み込めませんでした: ${error.message ?: "入出力エラー"}", error)
+        }
+        val previous = lastSyncedBytes
+        if (previous != null && bytes.contentEquals(previous)) return
+        val stored = try {
+            json.decodeFromString<StoredData>(String(bytes, Charsets.UTF_8))
+        } catch (_: Exception) {
+            throw DataFileCorruptedException("保存データが破損しているため更新を中止しました（元のファイルは変更していません）")
+        }
+        _data.value = stored.toDesktopData()
+        lastSyncedBytes = bytes
+    }
+
+    private fun commitLocked(newData: DesktopData) {
+        persistLocked(newData)
         _data.value = newData
     }
 
     private fun load() {
         if (!Files.exists(file)) return
         try {
-            val stored = json.decodeFromString<StoredData>(Files.readString(file, Charsets.UTF_8))
-            _data.value = DesktopData(
-                workplaces = stored.workplaces.map {
-                    WorkplaceRecord(
-                        id = it.id,
-                        name = it.name,
-                        colorArgb = it.colorArgb,
-                        baseHourlyRate = it.baseHourlyRate,
-                        nightPremiumPercent = it.nightPremiumPercent,
-                        transportAllowance = it.transportAllowance,
-                        payPeriodCloseDay = it.payPeriodCloseDay,
-                        sortOrder = it.sortOrder,
-                    )
-                },
-                shifts = stored.shifts.map {
-                    ShiftRecord(
-                        id = it.id,
-                        workplaceId = it.workplaceId,
-                        dateEpochDay = it.dateEpochDay,
-                        startMinute = it.startMinute,
-                        endMinute = it.endMinute,
-                        breakMinutes = it.breakMinutes,
-                        notes = it.notes,
-                    )
-                },
-            )
+            val bytes = Files.readAllBytes(file)
+            val stored = json.decodeFromString<StoredData>(String(bytes, Charsets.UTF_8))
+            _data.value = stored.toDesktopData()
+            lastSyncedBytes = bytes
         } catch (error: Exception) {
             val backupName = "${file.fileName}.corrupt-${System.currentTimeMillis()}.bak"
             val backup = file.resolveSibling(backupName)
@@ -340,11 +422,14 @@ class DesktopRepository(private val file: Path) {
             } else {
                 "保存データを読み込めませんでした（${error.message ?: "不明なエラー"}）。"
             }
+            lastSyncedBytes = null
+            _data.value = DesktopData()
         }
     }
 
-    private fun persist(data: DesktopData) {
-        val parent = file.parent
+    private fun persistLocked(data: DesktopData) {
+        val target = file.toAbsolutePath().normalize()
+        val parent = target.parent
         if (parent != null) Files.createDirectories(parent)
         val stored = StoredData(
             workplaces = data.workplaces.map {
@@ -372,12 +457,56 @@ class DesktopRepository(private val file: Path) {
             },
         )
         val payload = json.encodeToString(stored)
-        val temp = file.resolveSibling("${file.fileName}.tmp")
-        Files.writeString(temp, payload, Charsets.UTF_8)
+        val bytes = payload.toByteArray(Charsets.UTF_8)
+        val tempDir = parent ?: Paths.get("").toAbsolutePath()
+        val temp = Files.createTempFile(tempDir, "${target.fileName}.", ".tmp")
         try {
-            Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
-        } catch (_: IOException) {
-            Files.move(temp, file, StandardCopyOption.REPLACE_EXISTING)
+            Files.write(temp, bytes)
+            try {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING, StandardCopyOption.ATOMIC_MOVE)
+            } catch (_: IOException) {
+                Files.move(temp, target, StandardCopyOption.REPLACE_EXISTING)
+            }
+        } finally {
+            runCatching { Files.deleteIfExists(temp) }
+        }
+        lastSyncedBytes = bytes
+    }
+
+    private fun StoredData.toDesktopData(): DesktopData = DesktopData(
+        workplaces = workplaces.map {
+            WorkplaceRecord(
+                id = it.id,
+                name = it.name,
+                colorArgb = it.colorArgb,
+                baseHourlyRate = it.baseHourlyRate,
+                nightPremiumPercent = it.nightPremiumPercent,
+                transportAllowance = it.transportAllowance,
+                payPeriodCloseDay = it.payPeriodCloseDay,
+                sortOrder = it.sortOrder,
+            )
+        },
+        shifts = shifts.map {
+            ShiftRecord(
+                id = it.id,
+                workplaceId = it.workplaceId,
+                dateEpochDay = it.dateEpochDay,
+                startMinute = it.startMinute,
+                endMinute = it.endMinute,
+                breakMinutes = it.breakMinutes,
+                notes = it.notes,
+            )
+        },
+    )
+
+    private companion object {
+        private const val MAX_LOCK_ATTEMPTS = 1000
+        private const val LOCK_RETRY_MILLIS = 10L
+        private val inProcessLocks = ConcurrentHashMap<String, Any>()
+
+        private fun lockKey(path: Path): String {
+            val normalized = path.toAbsolutePath().normalize().toString()
+            return if (java.io.File.separatorChar == '\\') normalized.lowercase(Locale.ROOT) else normalized
         }
     }
 }
