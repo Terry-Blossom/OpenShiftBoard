@@ -452,7 +452,7 @@ private fun CalendarSyncSection(
                         fontWeight = FontWeight.Bold,
                     )
                     Text(
-                        text = "既定では無効です。有効にしたときだけ Google と通信し、シフトを予定として追加します。",
+                        text = "既定では無効です。有効にしたときだけ Google と通信し、シフトを予定として追加・更新・削除します。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
@@ -671,7 +671,7 @@ private fun CalendarSyncSection(
                 text = "全職場のシフトを、職場名のタイトル・場所、シフトのメモを説明にした時刻付き予定（Asia/Tokyo）として追加・更新・削除します。" +
                     "既定では今日以降（Asia/Tokyo）のシフトのみを対象とします。" +
                     "同じタイトル・開始・終了の予定が既にあればスキップし、時刻が変わった予定は更新、削除したシフトの予定は削除します。" +
-                    "終日予定・タイトルが職場名と一致しない予定・他の職場の予定には触れません。",
+                    "終日予定・タイトルが職場名と一致しない予定・登録されていない職場名の予定には触れません。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

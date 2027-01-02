@@ -1,13 +1,13 @@
 # OpenShiftBoard
 
-シフトボード系アプリの操作性・機能感を踏襲した、オープンソース（MIT License）のデスクトップ向けシフト管理アプリです。オフラインで完結し、シフト管理・職場管理・給与概算・CSV 入出力を備えています。v0.2.1 でオプトインの Google カレンダー連携（予定の追加）を追加し、v0.2.3 で時刻変更の更新とシフト削除への追従に対応しました。
+シフトボード系アプリの操作性・機能感を踏襲した、オープンソース（MIT License）のデスクトップ向けシフト管理アプリです。オフラインで完結し、シフト管理・職場管理・給与概算・CSV 入出力を備えています。v0.2.1 でオプトインの Google カレンダー連携（予定の追加）を追加し、v0.2.3 で時刻変更の更新とシフト削除への追従、v0.2.4 でシフト保存後の自動反映（デバウンス同期）に対応しました。
 
 - **デスクトップ版（Windows / macOS / Linux）**: Compose Multiplatform Desktop の PC アプリ
 - **MCP サーバー（stdio）**: `OpenShiftBoard.exe --mcp` で起動し、AI クライアントから職場・シフト・給与・CSV を操作
 
 給与計算・時刻計算・CSV コーデック・データモデルは Kotlin/JVM 共通モジュール `:shared` に集約しています。
 
-> 現在のバージョンは v0.2.3 です。Google カレンダーへの予定の追加・更新・削除（オプトイン・既定オフ）を実装済みで、複数端末向けのクラウド同期は未実装です。将来設計と連携の実装メモを [docs/shiftboard-sync.md](docs/shiftboard-sync.md) にまとめています。
+> 現在のバージョンは v0.2.4 です。Google カレンダーへの予定の追加・更新・削除とシフト保存後の自動反映（オプトイン・既定オフ）を実装済みで、複数端末向けのクラウド同期は未実装です。将来設計と連携の実装メモを [docs/shiftboard-sync.md](docs/shiftboard-sync.md) にまとめています。
 
 ## 主な機能
 
@@ -16,7 +16,7 @@
 - **職場管理**: 職場名、カラーパレット、時給（円/時）、深夜割増率（%）、交通費（円/シフト）、給与締め日（1〜31日／末日）。職場削除時は関連シフトも削除（確認あり）。
 - **給与・統計**: 月別・職場別フィルタで、合計実働時間、深夜時間、基本給、深夜割増、交通費、概算合計、勤務日数、シフト件数、職場別内訳を表示。
 - **CSV エクスポート／インポート**: ファイルダイアログで任意の場所へ保存・読み込み。シフトボード Morphe パッチが出力する 14 列シフト CSV と勤務先 CSV（`shiftboard_workplaces_*.csv`）をヘッダーから自動判別して取り込める。シフトは未登録の職場を自動作成、勤務先は同名の既存職場を更新し、不正行は行番号付きでスキップ報告。
-- **Google カレンダー連携（v0.2.3・オプトイン）**: 設定画面から有効にしたときだけ、全職場のシフトを時刻付き予定（`Asia/Tokyo`）として Google カレンダーへ追加・更新・削除します。既定は無効で、無効のあいだは外部 HTTP 通信を一切行いません。同じシフトは重複登録せず（冪等）、時刻変更は既存予定を更新し、削除したシフトは予定も削除します。終日予定・タイトルが職場名と一致しない予定・他職場の予定・過去の予定には触れません。詳細は [Google カレンダー連携](#google-カレンダー連携v023) を参照してください。
+- **Google カレンダー連携（v0.2.4・オプトイン）**: 設定画面から有効にしたときだけ、全職場のシフトを時刻付き予定（`Asia/Tokyo`）として Google カレンダーへ追加・更新・削除します。既定は無効で、無効のあいだは外部 HTTP 通信を一切行いません。同じシフトは重複登録せず（冪等）、時刻変更は既存予定を更新し、削除したシフトは予定も削除します。v0.2.4 からは、アプリ内でシフトを追加・変更・削除して保存すると、1.5 秒のデバウンス後に自動で差分を反映します。終日予定・タイトルが職場名と一致しない予定・他の職場の予定・過去の予定には触れません。詳細は [Google カレンダー連携](#google-カレンダー連携v024) を参照してください。
 - **ローカル保存**: JSON ファイル（`%APPDATA%\OpenShiftBoard\data.json`）。変更のたびに一時ファイル経由でアトミックに書き出します。
 - **設定画面**: 職場管理への導線、CSV 操作、Google カレンダー連携（有効/無効・連携状態・OAuth クライアント設定・連携/解除・今すぐ反映・自動反映）、データ保存先、MCP 接続情報、同期設計ドキュメントのビューア、アプリ情報。
 - **MCP サーバー**: stdio の JSON-RPC 2.0 で AI クライアントに 11 個のツール（職場・シフト・給与・CSV）を提供。
@@ -120,11 +120,12 @@ OpenMausBot の場合は **Plugins → MCP servers → Add server** に次の `m
 
 v0.2.1 からは **アプリ本体の「Google カレンダー連携」**（オプトイン・設定画面から手動または自動反映）を使えます。従来どおり秘書ボットが MCP ツール `list_shifts` で取得して反映する運用も利用できます（本節の後半）。
 
-### Google カレンダー連携（v0.2.3）
+### Google カレンダー連携（v0.2.4）
 
 #### 概要
 
-- 設定画面の「Google カレンダー連携」で **連携を有効** にしたときだけ動作します。**既定はオフ**で、オフのあいだは起動時・定期・手動のいずれも外部 HTTP 通信を一切行いません。
+- 設定画面の「Google カレンダー連携」で **連携を有効** にしたときだけ動作します。**既定はオフ**で、オフのあいだは起動時・定期・手動・シフト保存後のいずれも外部 HTTP 通信を一切行いません。
+- **シフト保存後に自動反映（v0.2.4）**: アプリ内でシフトを追加・変更・削除（メモ変更を含む）したり、職場を変更・削除したり、CSV を取り込んだりすると、最後の変更から 1.5 秒（デバウンス）後に自動で一覧を取得して差分同期します。連携が無効・設定未完了・未認証のときは何もしません。連続操作は 1 回の同期にまとめ、同期中にさらに変更があれば完了後に 1 回だけ追従します。
 - 対象は全職場のシフトです。対象カレンダーは既定で `primary`（連携した Google アカウントのメインカレンダー）。`otetcham@gmail.com` など任意のカレンダー ID を指定できます（共有カレンダーはその ID を入力）。
 - 1 シフト = 1 予定として **追加（POST）・時刻更新（PATCH）・削除（DELETE）** を行います。追加する予定と更新する予定には管理印として `extendedProperties.private.osb = "1"` を付けます。
 - 更新は既存予定の開始・終了時刻と管理印だけを送り、タイトル・場所・説明は変更しません（壊しません）。
@@ -279,7 +280,7 @@ shop_id,shop_name,base_hourly_rate,night_premium_percent,transport_allowance,pay
 - Compose Multiplatform Desktop 1.7.3（Material 3・Material Icons Extended）
 - kotlinx.serialization JSON 1.7.3 / kotlinx.coroutines-swing 1.9.0
 - MCP サーバー: 外部ライブラリなしの自前実装（stdio・JSON-RPC 2.0、`kotlinx.serialization.json` で処理）
-- Google カレンダー連携（v0.2.3）: 外部 SDK なし。JDK 17 標準の `java.net.http.HttpClient`（HTTPS）・`com.sun.net.httpserver.HttpServer`（`127.0.0.1` ループバック）・`MessageDigest` / `SecureRandom`（PKCE）と `kotlinx.serialization.json`、OAuth 2.0（PKCE S256 + ループバックリダイレクト）
+- Google カレンダー連携（v0.2.4）: 外部 SDK なし。JDK 17 標準の `java.net.http.HttpClient`（HTTPS）・`com.sun.net.httpserver.HttpServer`（`127.0.0.1` ループバック）・`MessageDigest` / `SecureRandom`（PKCE）と `kotlinx.serialization.json`、OAuth 2.0（PKCE S256 + ループバックリダイレクト）
 - 共通モジュール `:shared`: Kotlin/JVM ライブラリ（`SalaryCalculator`・`ShiftTime`・`CalendarSyncPlanner`・`ShiftCsv`・`Palette`・共通モデル・フォーマッタ）
 - テスト: JUnit 4、デスクトップ UI テストは Compose UI Test（`runDesktopComposeUiTest`）、カレンダー API／OAuth はモック HTTP とローカル HTTP サーバーで検証
 
@@ -308,12 +309,12 @@ docs/desktop-calendar.png    カレンダー画面のスクリーンショット
 
 ## Windows 配布版の入手と起動（GitHub Release）
 
-1. [Releases（v0.2.3）](https://github.com/Terry-Blossom/OpenShiftBoard/releases/tag/v0.2.3) から `OpenShiftBoard-0.2.3-windows-x64.zip` をダウンロードします（v0.2.3 の Release 公開前は、リポジトリの `./gradlew :desktop:createDistributable` で生成した `desktop/build/compose/binaries/main/app/OpenShiftBoard` を zip に固めて利用できます）。
+1. [Releases（v0.2.4）](https://github.com/Terry-Blossom/OpenShiftBoard/releases/tag/v0.2.4) から `OpenShiftBoard-0.2.4-windows-x64.zip` をダウンロードします（v0.2.4 の Release 公開前は、リポジトリの `./gradlew :desktop:createDistributable` で生成した `desktop/build/compose/binaries/main/app/OpenShiftBoard` を zip に固めて利用できます）。
 2. 任意のフォルダ（例: `C:\Users\<user>\Apps\`）に展開すると `OpenShiftBoard\OpenShiftBoard.exe` ができます。
 3. `OpenShiftBoard.exe` をダブルクリックすると GUI が起動します。MCP クライアントからは `OpenShiftBoard.exe --mcp` として起動します（登録方法は下記「MCP サーバー（AI 連携）」を参照）。
 
 - zip には exe と同梱ランタイムが入っており、単体で動作します（JDK のインストールは不要）。
-- Windows インストーラー版として `OpenShiftBoard-0.2.3.msi` も同じ Release に添付しています（v0.2.3 の Release 公開前は、リポジトリの `./gradlew :desktop:packageMsi` で生成した `desktop/build/compose/binaries/main/msi/OpenShiftBoard-0.2.3.msi` を利用できます）。
+- Windows インストーラー版として `OpenShiftBoard-0.2.4.msi` も同じ Release に添付しています（v0.2.4 の Release 公開前は、リポジトリの `./gradlew :desktop:packageMsi` で生成した `desktop/build/compose/binaries/main/msi/OpenShiftBoard-0.2.4.msi` を利用できます）。
 - データは既定で `%APPDATA%\OpenShiftBoard\data.json` に保存されます。Google カレンダー連携の設定（`calendar-sync.json`）とトークン（`calendar-oauth-token.json`）も同じフォルダに保存されます。
 
 ## ビルドとテスト
@@ -378,7 +379,7 @@ Windows では `gradlew.bat` を使用してください。
 
 ## 同期設計
 
-クラウド同期・バックアップの将来設計と、v0.2.3 の Google カレンダー連携の実装メモ（OAuth・保存形式・対応付け・更新／削除・テスト）は [docs/shiftboard-sync.md](docs/shiftboard-sync.md) を参照してください。設定画面の「同期設計」からもアプリ内で閲覧できます。
+クラウド同期・バックアップの将来設計と、v0.2.4 の Google カレンダー連携の実装メモ（OAuth・保存形式・対応付け・更新／削除・テスト）は [docs/shiftboard-sync.md](docs/shiftboard-sync.md) を参照してください。設定画面の「同期設計」からもアプリ内で閲覧できます。
 
 ## ライセンス
 

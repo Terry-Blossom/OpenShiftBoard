@@ -101,6 +101,8 @@ class OAuthTokenProvider(
  * - 有効・設定済み・認証済みなら必ず一覧を取得して差分を計画し、追加（POST）・時刻更新（PATCH）・削除（DELETE）する（冪等）。
  * - 対象シフトが 0 件でも一覧を取得し、管理対象の残存予定を削除できる。
  * - 成功・失敗は `calendar-sync.json` に永続化し、UI 用の [state] を更新する。
+ * - [scheduleSyncAfterChange] はシフト・職場などのローカル変更後にデバウンス付きで自動同期を予約する
+ *   （有効・設定済み・認証済みのときだけ動く）。
  */
 class CalendarSyncService(
     private val repository: DesktopRepository,
@@ -111,10 +113,28 @@ class CalendarSyncService(
     private val ioDispatcher: CoroutineDispatcher = Dispatchers.IO,
     private val oauthClient: GoogleOAuthClient? = null,
     private val openBrowser: (String) -> Unit = { url -> openSystemBrowser(url) },
+    private val changeDebounceMs: Long = DEFAULT_CHANGE_SYNC_DEBOUNCE_MS,
 ) {
     private val mutex = Mutex()
     private var schedulerJob: Job? = null
     private var startupSyncDone = false
+
+    /** ローカル変更後のデバウンス自動同期ワーカー。実行中・待機中はこの 1 ジョブだけが走る。 */
+    private var debouncedSyncJob: Job? = null
+
+    /**
+     * 自動同期の予約状態。[autoSyncLock] で守る。
+     *
+     * - [autoSyncRequestVersion] はローカル変更のたびに増える版数。
+     * - [autoSyncHandledVersion] は「同期開始時に読み込んだデータへ反映済み」の版数。
+     * - ワーカーは版数が進んでいる間だけ、最後の変更から [changeDebounceMs] 静かになるのを待って同期する。
+     */
+    private val autoSyncLock = Any()
+    private var autoSyncRequestVersion = 0L
+    private var autoSyncHandledVersion = 0L
+    private var autoSyncLastChangeNanos = 0L
+    private var autoSyncWorkerRunning = false
+    private var autoSyncWorkerId = 0L
 
     /**
      * 自動反映スケジューラ専用のスコープ。画面のコンポジションスコープには依存しない
@@ -158,14 +178,49 @@ class CalendarSyncService(
         store.saveSettings(updated)
         _settings.value = updated
         refreshState()
+        if (!updated.enabled) cancelDebouncedSync()
+    }
+
+    /**
+     * シフト・職場などのローカル変更直後に呼ぶ自動同期の予約。
+     *
+     * - 連携が無効・認証情報未設定・トークン未保存のときは何もしない（通信もジョブ起動もしない）。
+     * - 連続して呼ばれたときは、最後の変更から [changeDebounceMs] 経過するのを待って 1 回だけ同期する。
+     * - 同期中（[mutex] 保持中）に予約が発火した場合は、実行中の同期の完了を待ってから
+     *   最新の状態で 1 回だけ追従同期する。同期中にさらに変更が来ても追従は 1 回にまとまる。
+     * - 同期の失敗は [state] / `lastError` に記録し、呼び出し元（シフト保存側）へ例外を投げない。
+     *   [CancellationException] だけは再スローしてワーカーを止める。
+     */
+    @Synchronized
+    fun scheduleSyncAfterChange() {
+        val current = _settings.value
+        if (!current.enabled || !current.hasCredentials) return
+        val hasTokens = runCatching { tokenProvider.hasTokens() }.getOrDefault(false)
+        if (!hasTokens) return
+        var launchWorkerId: Long? = null
+        synchronized(autoSyncLock) {
+            autoSyncRequestVersion += 1L
+            autoSyncLastChangeNanos = System.nanoTime()
+            if (!autoSyncWorkerRunning) {
+                autoSyncWorkerRunning = true
+                autoSyncWorkerId += 1L
+                launchWorkerId = autoSyncWorkerId
+            }
+        }
+        launchWorkerId?.let { workerId ->
+            debouncedSyncJob = schedulerScope.launch { runAutoSyncLoop(workerId) }
+        }
     }
 
     /** 「今すぐ反映」。無効・未設定・未認証のときは通信せずエラーを返す。 */
-    suspend fun syncNow(): CalendarSyncResult = mutex.withLock {
+    suspend fun syncNow(): CalendarSyncResult = mutex.withLock { syncNowLocked() }
+
+    /** [mutex] を保持した状態で同期 1 回分を実行する。 */
+    private suspend fun syncNowLocked(): CalendarSyncResult {
         val current = _settings.value
         val nowMs = clock()
         if (!current.enabled) {
-            return@withLock CalendarSyncResult(
+            return CalendarSyncResult(
                 addedCount = 0,
                 skippedCount = 0,
                 syncedAtEpochMs = nowMs,
@@ -173,14 +228,14 @@ class CalendarSyncService(
             )
         }
         if (!current.hasCredentials) {
-            return@withLock failSync(
+            return failSync(
                 "クライアント ID とクライアントシークレットを設定して「保存」してから実行してください。",
                 nowMs,
             )
         }
         val hasTokens = runCatching { tokenProvider.hasTokens() }.getOrDefault(false)
         if (!hasTokens) {
-            return@withLock failSync(
+            return failSync(
                 "Google アカウントと連携されていません。「Google アカウントで連携」を押して認証してください。",
                 nowMs,
             )
@@ -188,7 +243,7 @@ class CalendarSyncService(
 
         _state.update { it.copy(isSyncing = true) }
         refreshState()
-        return@withLock try {
+        return try {
             withContext(ioDispatcher) { performSync(current) }
         } catch (e: CancellationException) {
             _state.update { it.copy(isSyncing = false) }
@@ -205,6 +260,100 @@ class CalendarSyncService(
         } catch (e: Throwable) {
             _state.update { it.copy(isSyncing = false) }
             failSync(messageFor(e), clock())
+        }
+    }
+
+    /**
+     * デバウンス付き自動同期ワーカー。1 つの版数について 1 回だけ同期する。
+     *
+     * 同期の開始前に、その時点の要求版数を「反映済み」として確定してから [performSync] で最新データを読む。
+     * 同期中に届いた変更は版数が進んだまま残るので、完了後にもう一度だけデバウンス待ち→同期を行う
+     * （連続編集がまとめて 1 回の追従同期になる）。
+     */
+    private suspend fun runAutoSyncLoop(workerId: Long) {
+        try {
+            while (true) {
+                waitForDebounce()
+                val pending = synchronized(autoSyncLock) { autoSyncRequestVersion > autoSyncHandledVersion }
+                if (!pending) {
+                    markWorkerStopped(workerId)
+                    return
+                }
+                val current = _settings.value
+                val hasTokens = runCatching { tokenProvider.hasTokens() }.getOrDefault(false)
+                if (!current.enabled || !current.hasCredentials || !hasTokens) {
+                    markWorkerStopped(workerId)
+                    return
+                }
+                var handledAtStart = 0L
+                mutex.withLock {
+                    handledAtStart = synchronized(autoSyncLock) {
+                        autoSyncHandledVersion = autoSyncRequestVersion
+                        autoSyncRequestVersion
+                    }
+                    syncQuietlyLocked()
+                }
+                val finished = synchronized(autoSyncLock) {
+                    if (autoSyncRequestVersion > handledAtStart) {
+                        false
+                    } else if (autoSyncWorkerId == workerId) {
+                        autoSyncWorkerRunning = false
+                        true
+                    } else {
+                        // 停止・再起動で世代が替わっている（このワーカーはもう役目を終える）。
+                        true
+                    }
+                }
+                if (finished) return
+            }
+        } catch (e: CancellationException) {
+            markWorkerStopped(workerId)
+            throw e
+        } catch (_: Throwable) {
+            // 予期しない失敗でも、次回の変更で自動同期を再開できるようにする。
+            markWorkerStopped(workerId)
+        }
+    }
+
+    /** 最後のローカル変更から [changeDebounceMs] 経過するまで待つ。待機中に変更があれば待ち直す。 */
+    private suspend fun waitForDebounce() {
+        while (true) {
+            val lastChangeNanos = synchronized(autoSyncLock) {
+                if (autoSyncRequestVersion <= autoSyncHandledVersion) return
+                autoSyncLastChangeNanos
+            }
+            val elapsedMs = (System.nanoTime() - lastChangeNanos) / 1_000_000L
+            val remainingMs = changeDebounceMs - elapsedMs
+            if (remainingMs <= 0L) return
+            delay(remainingMs)
+        }
+    }
+
+    /** [mutex] 保持中に呼ぶ。失敗は [state] / `lastError` に記録され、例外は外へ漏れない。 */
+    private suspend fun syncQuietlyLocked() {
+        try {
+            syncNowLocked()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (_: Throwable) {
+            // syncNowLocked が failSync / state 更新を済ませている。保存側へは伝播させない。
+        }
+    }
+
+    private fun markWorkerStopped(workerId: Long) {
+        synchronized(autoSyncLock) {
+            if (autoSyncWorkerId == workerId) autoSyncWorkerRunning = false
+        }
+    }
+
+    /** 待機中・実行中のデバウンス自動同期を止め、未処理の変更要求は消化済みにして捨てる。 */
+    private fun cancelDebouncedSync() {
+        debouncedSyncJob?.cancel()
+        debouncedSyncJob = null
+        synchronized(autoSyncLock) {
+            autoSyncHandledVersion = autoSyncRequestVersion
+            autoSyncWorkerRunning = false
+            autoSyncWorkerId += 1L
         }
     }
 
@@ -309,6 +458,7 @@ class CalendarSyncService(
     @Synchronized
     fun disconnectGoogle() {
         runCatching { store.clearTokens() }
+        cancelDebouncedSync()
         val prev = _settings.value
         val updated = prev.copy(lastError = null)
         runCatching { store.saveSettings(updated) }
@@ -349,9 +499,13 @@ class CalendarSyncService(
         schedulerJob = null
     }
 
-    /** 自動反映スケジューラを停止する（画面の onDispose から呼ぶ）。 */
+    /**
+     * 自動反映スケジューラとデバウンス自動同期の待機を停止する（画面の onDispose から呼ぶ）。
+     * [startScheduler] の再呼び出しではデバウンス自動同期は止めない（編集直後の予約を消さないため）。
+     */
     fun stop() {
         stopScheduler()
+        cancelDebouncedSync()
     }
 
     private fun failSync(message: String, nowMs: Long): CalendarSyncResult {
@@ -408,6 +562,9 @@ class CalendarSyncService(
     }
 
     companion object {
+        /** ローカル変更後、自動同期を始めるまでの既定のデバウンス時間（ミリ秒）。 */
+        const val DEFAULT_CHANGE_SYNC_DEBOUNCE_MS = 1500L
+
         /** 実運用の依存（JDK 標準 HTTP・ループバック HttpServer）でサービスを作る。 */
         fun createDefault(
             repository: DesktopRepository,

@@ -61,8 +61,14 @@ fun DesktopApp(
     ) {
         service.startScheduler()
     }
-    DisposableEffect(service) {
-        onDispose { service.stop() }
+    // シフト・職場の保存（commit）直後にカレンダーへのデバウンス自動同期を予約する。
+    // 画面を離れるときはフックを外してからサービスを止める。
+    DisposableEffect(repository, service) {
+        repository.onLocalChange = { service.scheduleSyncAfterChange() }
+        onDispose {
+            repository.onLocalChange = null
+            service.stop()
+        }
     }
 
     var tab by remember { mutableStateOf(DesktopTab.CALENDAR) }

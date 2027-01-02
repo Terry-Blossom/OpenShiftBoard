@@ -8,6 +8,7 @@ import com.terryblossom.openshiftboard.domain.ExistingCalendarEvent
 import com.terryblossom.openshiftboard.model.ShiftRecord
 import com.terryblossom.openshiftboard.model.WorkplaceRecord
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
@@ -22,6 +23,7 @@ import org.junit.rules.TemporaryFolder
 import java.time.Instant
 import java.time.LocalDate
 import java.time.OffsetDateTime
+import java.util.concurrent.CountDownLatch
 
 class CalendarSyncServiceTest {
     @get:Rule
@@ -55,6 +57,8 @@ class CalendarSyncServiceTest {
         val deletedEventIds = ArrayList<String>()
         val existing = ArrayList<ExistingCalendarEvent>()
         var listError: Exception? = null
+        /** 設定すると listEvents がこのラッチの解放まで止まる（同期中の追従を再現するため）。 */
+        var listGate: CountDownLatch? = null
         var createError: Exception? = null
         var createFailOnCall: Int? = null
         var updateError: Exception? = null
@@ -71,6 +75,7 @@ class CalendarSyncServiceTest {
             listCalls++
             listTokens.add(accessToken)
             listRanges.add(timeMin to timeMax)
+            listGate?.await()
             listError?.let { throw it }
             return existing.toList()
         }
@@ -142,8 +147,11 @@ class CalendarSyncServiceTest {
         val service: CalendarSyncService,
     )
 
-    private fun newEnv(): Env {
-        val dir = tempFolder.root.toPath()
+    private var envSequence = 0
+
+    private fun newEnv(changeDebounceMs: Long = CalendarSyncService.DEFAULT_CHANGE_SYNC_DEBOUNCE_MS): Env {
+        // 1 テスト内で複数のサービスを作っても設定・トークンが混ざらないよう、環境ごとに別フォルダを使う。
+        val dir = tempFolder.root.toPath().resolve("env-${envSequence++}")
         val repository = DesktopRepository(dir.resolve("data.json"))
         val store = CalendarSyncStore.forDataFile(repository.dataFilePath)
         val api = FakeCalendarApiClient()
@@ -158,6 +166,7 @@ class CalendarSyncServiceTest {
             tokenProvider = tokenProvider,
             clock = clock,
             ioDispatcher = Dispatchers.Unconfined,
+            changeDebounceMs = changeDebounceMs,
         )
         return Env(repository, store, api, transport, service)
     }
@@ -1052,6 +1061,285 @@ class CalendarSyncServiceTest {
         assertEquals(expected, env.service.state.value.lastSummary)
         assertEquals(expected, env.store.loadSettings().lastSyncSummary)
         assertNull(env.service.state.value.lastError)
+    }
+
+    // ---- v0.2.4: シフト保存後のデバウンス自動同期 ----
+
+    private val fastDebounce = 80L
+
+    /** 条件が満たされるまで実時間で最大 [timeoutMs] 待つ。 */
+    private fun waitUntil(timeoutMs: Long = 5_000L, condition: () -> Boolean): Boolean = runBlocking {
+        withTimeoutOrNull(timeoutMs) {
+            while (!condition()) delay(10)
+            true
+        } == true
+    }
+
+    @Test
+    fun scheduleSyncAfterChange_syncsAddedUpdatedAndDeletedOnceAfterDebounce() {
+        val env = newEnv(changeDebounceMs = fastDebounce)
+        val cafe = env.addWorkplace("カフェ")
+        val keepId = env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "変更")
+        val deleteId = env.addShift(cafe, jan11, 10 * 60, 15 * 60, notes = "削除")
+        env.saveTokens()
+        env.enable()
+        val first = runBlocking { env.service.syncNow() }
+        assertEquals(2, first.addedCount)
+        assertEquals(1, env.api.listCalls)
+
+        // ローカル変更（時刻変更・削除・追加）のあと、保存側から予約が飛ぶ想定で 1 回呼ぶ。
+        val keep = env.repository.data.value.shifts.single { it.id == keepId }
+        env.repository.updateShift(keep.copy(endMinute = 18 * 60))
+        env.repository.deleteShift(deleteId)
+        env.addShift(cafe, LocalDate.of(2027, 1, 12), 18 * 60, 22 * 60, notes = "新規")
+        env.service.scheduleSyncAfterChange()
+
+        val expected = "追加 1 件 / 更新 1 件 / 削除 1 件 / スキップ 0 件"
+        assertTrue(waitUntil { env.api.createCalls == 3 && env.api.updateCalls == 1 && env.api.deleteCalls == 1 })
+        assertTrue(waitUntil { env.service.state.value.lastSummary == expected })
+        // 予約 1 回につき同期は 1 回だけ（初回同期の一覧取得 + 自動同期の一覧取得）。
+        assertEquals(2, env.api.listCalls)
+        assertEquals("evt-1", env.api.updated.single().eventId)
+        assertEquals("2027-01-10T09:00:00+09:00", env.api.updated.single().startDateTime)
+        assertEquals("2027-01-10T18:00:00+09:00", env.api.updated.single().endDateTime)
+        assertEquals(listOf("evt-2"), env.api.deletedEventIds)
+        assertEquals("新規", env.api.created.last().description)
+        assertEquals("2027-01-12T18:00:00+09:00", env.api.created.last().startDateTime)
+        assertNull(env.service.state.value.lastError)
+        assertEquals(CalendarSyncStatus.CONNECTED, env.service.state.value.status)
+        assertFalse(env.service.state.value.isSyncing)
+        assertEquals(expected, env.store.loadSettings().lastSyncSummary)
+        assertEquals(NOW_MS, env.store.loadSettings().lastSyncedAtEpochMs)
+
+        // 追従のための余分な再同期は走らない。
+        runBlocking { delay(300) }
+        assertEquals(2, env.api.listCalls)
+        assertEquals(3, env.api.createCalls)
+        env.service.stop()
+    }
+
+    @Test
+    fun consecutiveScheduleCalls_areCoalescedIntoOneSync() {
+        assertEquals(1500L, CalendarSyncService.DEFAULT_CHANGE_SYNC_DEBOUNCE_MS)
+        val env = newEnv(changeDebounceMs = 120L)
+        val cafe = env.addWorkplace("カフェ")
+        env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "早番")
+        env.saveTokens()
+        env.enable()
+        assertEquals(1, runBlocking { env.service.syncNow() }.addedCount)
+
+        for (i in 1..4) {
+            env.addShift(cafe, jan10.plusDays(i.toLong()), 9 * 60, 17 * 60, notes = "追加$i")
+            env.service.scheduleSyncAfterChange()
+            runBlocking { delay(20) }
+        }
+        assertTrue(waitUntil { env.api.createCalls == 5 })
+        val expected = "追加 4 件 / 更新 0 件 / 削除 0 件 / スキップ 1 件"
+        assertTrue(waitUntil { env.service.state.value.lastSummary == expected })
+        assertEquals(2, env.api.listCalls)
+        assertEquals(listOf("追加1", "追加2", "追加3", "追加4"), env.api.created.drop(1).map { it.description })
+        assertNull(env.service.state.value.lastError)
+
+        runBlocking { delay(400) }
+        assertEquals(2, env.api.listCalls)
+        assertEquals(5, env.api.createCalls)
+        env.service.stop()
+    }
+
+    @Test
+    fun scheduleSyncAfterChange_doesNothingWhenDisabledUnconfiguredOrUnauthenticated() {
+        // 無効（トークン・認証情報・シフトは揃っているが enabled == false）
+        val disabled = newEnv(changeDebounceMs = fastDebounce)
+        val cafe1 = disabled.addWorkplace("カフェ")
+        disabled.addShift(cafe1, jan10, 9 * 60, 17 * 60, notes = "早番")
+        disabled.saveTokens()
+        disabled.service.scheduleSyncAfterChange()
+        runBlocking { delay(250) }
+        assertEquals(0, disabled.api.listCalls)
+        assertTrue(disabled.transport.requests.isEmpty())
+        assertEquals(CalendarSyncStatus.DISABLED, disabled.service.state.value.status)
+        assertNull(disabled.service.state.value.lastError)
+        disabled.service.stop()
+
+        // 有効だが認証情報（クライアント ID / シークレット）が未設定
+        val noCreds = newEnv(changeDebounceMs = fastDebounce)
+        val cafe2 = noCreds.addWorkplace("カフェ")
+        noCreds.addShift(cafe2, jan10, 9 * 60, 17 * 60, notes = "早番")
+        noCreds.saveTokens()
+        noCreds.service.updateSettings(
+            noCreds.service.settings.value.copy(enabled = true, clientId = "", clientSecret = ""),
+        )
+        assertEquals(CalendarSyncStatus.NOT_CONFIGURED, noCreds.service.state.value.status)
+        noCreds.service.scheduleSyncAfterChange()
+        runBlocking { delay(250) }
+        assertEquals(0, noCreds.api.listCalls)
+        assertTrue(noCreds.transport.requests.isEmpty())
+        assertNull(noCreds.service.state.value.lastError)
+        assertNull(noCreds.store.loadSettings().lastError)
+        noCreds.service.stop()
+
+        // 有効・認証情報ありだがトークン未保存
+        val noTokens = newEnv(changeDebounceMs = fastDebounce)
+        val cafe3 = noTokens.addWorkplace("カフェ")
+        noTokens.addShift(cafe3, jan10, 9 * 60, 17 * 60, notes = "早番")
+        noTokens.enable()
+        assertEquals(CalendarSyncStatus.NOT_AUTHENTICATED, noTokens.service.state.value.status)
+        noTokens.service.scheduleSyncAfterChange()
+        runBlocking { delay(250) }
+        assertEquals(0, noTokens.api.listCalls)
+        assertTrue(noTokens.transport.requests.isEmpty())
+        assertNull(noTokens.service.state.value.lastError)
+        assertNull(noTokens.store.loadSettings().lastError)
+        noTokens.service.stop()
+    }
+
+    @Test
+    fun autoSyncFailure_isRecordedInStateWithoutEscapingAndRecoversOnNextChange() {
+        val env = newEnv(changeDebounceMs = fastDebounce)
+        val cafe = env.addWorkplace("カフェ")
+        env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "早番")
+        env.saveTokens()
+        env.enable()
+        env.api.listError = CalendarApiException(
+            "Google カレンダー API でエラーが返されました（HTTP 500）: Backend Error",
+            statusCode = 500,
+        )
+
+        // 予約は呼び出し元へ例外を投げず、失敗は既存の lastError / state に乗る。
+        env.service.scheduleSyncAfterChange()
+        assertTrue(waitUntil { env.service.state.value.status == CalendarSyncStatus.ERROR })
+        val state = env.service.state.value
+        assertFalse(state.isSyncing)
+        assertEquals("エラー", state.statusLabel)
+        assertTrue(state.lastError!!.contains("HTTP 500"))
+        assertNull(state.lastSyncedAtEpochMs)
+        assertTrue(env.service.settings.value.lastError!!.contains("Backend Error"))
+        assertTrue(env.store.loadSettings().lastError!!.contains("Backend Error"))
+        assertEquals(1, env.api.listCalls)
+        assertEquals(0, env.api.createCalls)
+
+        // 失敗後もワーカーは止まらず、次の変更で再試行して回復できる。
+        env.api.listError = null
+        env.service.scheduleSyncAfterChange()
+        assertTrue(waitUntil { env.api.created.size == 1 && env.service.state.value.status == CalendarSyncStatus.CONNECTED })
+        assertNull(env.service.state.value.lastError)
+        assertNull(env.store.loadSettings().lastError)
+        assertEquals(1, env.api.createCalls)
+        assertEquals("追加 1 件 / 更新 0 件 / 削除 0 件 / スキップ 0 件", env.service.state.value.lastSummary)
+        env.service.stop()
+    }
+
+    @Test
+    fun scheduleDuringInFlightSync_waitsForCompletionAndFollowsUpOnceWithLatestState() {
+        val env = newEnv(changeDebounceMs = fastDebounce)
+        val cafe = env.addWorkplace("カフェ")
+        val changedId = env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "変更")
+        val deletedId = env.addShift(cafe, jan11, 10 * 60, 15 * 60, notes = "削除")
+        env.saveTokens()
+        env.enable()
+
+        val gate = CountDownLatch(1)
+        env.api.listGate = gate
+        runBlocking {
+            val firstSync = async(Dispatchers.Default) { env.service.syncNow() }
+            // 最初の同期が一覧取得で止まっている間に、ローカル変更と予約を重ねる。
+            assertTrue(withTimeoutOrNull(5_000L) { while (env.api.listCalls < 1) delay(5); true } == true)
+            assertTrue(env.service.state.value.isSyncing)
+
+            val changed = env.repository.data.value.shifts.single { it.id == changedId }
+            env.repository.updateShift(changed.copy(startMinute = 10 * 60))
+            env.repository.deleteShift(deletedId)
+            env.addShift(cafe, LocalDate.of(2027, 1, 12), 18 * 60, 22 * 60, notes = "新規")
+            repeat(3) {
+                env.service.scheduleSyncAfterChange()
+                delay(15)
+            }
+            // 予約が発火しても mutex 待ちになり、最初の同期と並行実行はされない。
+            delay(fastDebounce + 120L)
+            assertEquals(1, env.api.listCalls)
+            assertEquals(0, env.api.createCalls)
+            assertTrue(env.service.state.value.isSyncing)
+
+            gate.countDown()
+            val first = firstSync.await()
+            assertEquals(2, first.addedCount)
+
+            val expected = "追加 1 件 / 更新 1 件 / 削除 1 件 / スキップ 0 件"
+            assertTrue(
+                withTimeoutOrNull(5_000L) {
+                    while (env.api.updateCalls < 1 || env.api.deleteCalls < 1 || env.api.createCalls < 3 || env.service.state.value.lastSummary != expected) {
+                        delay(10)
+                    }
+                    true
+                } == true,
+            )
+            // 初回同期 + 追従同期の 1 回だけ。連続予約は 1 回の追従にまとまる。
+            assertEquals(2, env.api.listCalls)
+            assertEquals(3, env.api.createCalls)
+            assertEquals(1, env.api.updateCalls)
+            assertEquals(1, env.api.deleteCalls)
+            assertEquals("evt-1", env.api.updated.single().eventId)
+            assertEquals("2027-01-10T10:00:00+09:00", env.api.updated.single().startDateTime)
+            assertEquals("2027-01-10T17:00:00+09:00", env.api.updated.single().endDateTime)
+            assertEquals(listOf("evt-2"), env.api.deletedEventIds)
+            assertEquals("新規", env.api.created.last().description)
+            assertNull(env.service.state.value.lastError)
+            assertFalse(env.service.state.value.isSyncing)
+            assertEquals(CalendarSyncStatus.CONNECTED, env.service.state.value.status)
+
+            delay(350)
+            assertEquals(2, env.api.listCalls)
+            assertEquals(3, env.api.createCalls)
+        }
+        env.service.stop()
+    }
+
+    @Test
+    fun disablingOrStopping_cancelsPendingAutoSyncWithoutCommunication() {
+        val disabled = newEnv(changeDebounceMs = 300L)
+        val cafe1 = disabled.addWorkplace("カフェ")
+        disabled.addShift(cafe1, jan10, 9 * 60, 17 * 60, notes = "早番")
+        disabled.saveTokens()
+        disabled.enable()
+        disabled.service.scheduleSyncAfterChange()
+        runBlocking { delay(40) }
+        disabled.service.updateSettings(disabled.service.settings.value.copy(enabled = false))
+        runBlocking { delay(650) }
+        assertEquals(0, disabled.api.listCalls)
+        assertTrue(disabled.transport.requests.isEmpty())
+        assertEquals(CalendarSyncStatus.DISABLED, disabled.service.state.value.status)
+        assertNull(disabled.store.loadSettings().lastError)
+        disabled.service.stop()
+
+        val stopped = newEnv(changeDebounceMs = 300L)
+        val cafe2 = stopped.addWorkplace("カフェ")
+        stopped.addShift(cafe2, jan10, 9 * 60, 17 * 60, notes = "早番")
+        stopped.saveTokens()
+        stopped.enable()
+        stopped.service.scheduleSyncAfterChange()
+        runBlocking { delay(40) }
+        stopped.service.stop()
+        runBlocking { delay(650) }
+        assertEquals(0, stopped.api.listCalls)
+        assertTrue(stopped.transport.requests.isEmpty())
+        assertNull(stopped.store.loadSettings().lastError)
+    }
+
+    @Test
+    fun restartingScheduler_doesNotCancelPendingAutoSync() {
+        val env = newEnv(changeDebounceMs = 120L)
+        val cafe = env.addWorkplace("カフェ")
+        env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "早番")
+        env.saveTokens()
+        env.enable()
+        env.service.scheduleSyncAfterChange()
+        // 設定変更などで startScheduler が呼び直されても、編集直後の予約は消えない。
+        env.service.startScheduler()
+        env.service.startScheduler()
+        assertTrue(waitUntil { env.api.createCalls == 1 })
+        assertEquals(1, env.api.listCalls)
+        assertEquals("追加 1 件 / 更新 0 件 / 削除 0 件 / スキップ 0 件", env.service.state.value.lastSummary)
+        env.service.stop()
     }
 
     private companion object {

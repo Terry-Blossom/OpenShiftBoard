@@ -417,4 +417,107 @@ class DesktopRepositoryTest {
         val reloaded = DesktopRepository(file)
         assertEquals(2, reloaded.data.value.shifts.size)
     }
+
+    // ---- v0.2.4: ローカル変更フック（カレンダー自動同期の予約） ----
+
+    @Test
+    fun localChanges_notifyOnLocalChangeForShiftsAndWorkplaces() {
+        val repository = DesktopRepository(newFile())
+        var calls = 0
+        repository.onLocalChange = { calls++ }
+
+        val workplaceId = repository.addWorkplace(workplace())
+        assertEquals(1, calls)
+        val shiftId = repository.addShift(shift(workplaceId))
+        assertEquals(2, calls)
+
+        // メモだけの変更でも通知される
+        repository.updateShift(shift(workplaceId).copy(id = shiftId, notes = "メモ変更"))
+        assertEquals(3, calls)
+        assertEquals("メモ変更", repository.data.value.shifts.single().notes)
+
+        repository.updateWorkplace(repository.data.value.workplaces.single().copy(baseHourlyRate = 1350))
+        assertEquals(4, calls)
+
+        repository.deleteShift(shiftId)
+        assertEquals(5, calls)
+
+        repository.deleteWorkplace(workplaceId)
+        assertEquals(6, calls)
+        assertTrue(repository.data.value.workplaces.isEmpty())
+    }
+
+    @Test
+    fun csvImport_notifiesOnLocalChangeOnlyWhenDataChanges() {
+        val repository = DesktopRepository(newFile())
+        var calls = 0
+        repository.onLocalChange = { calls++ }
+
+        val shifts = repository.importCsv("2026-12-29,Cafe,09:00,17:00,60,朝番")
+        assertEquals(1, shifts.importedCount)
+        assertEquals(1, calls)
+        assertEquals(1, repository.data.value.workplaces.size)
+        assertEquals(1, repository.data.value.shifts.size)
+
+        // 行が無い CSV は保存も commit もされないので通知されない
+        val empty = repository.importCsv("")
+        assertEquals(0, empty.importedCount)
+        assertEquals(1, calls)
+
+        // 職場 CSV の新規作成でも通知される
+        val workplaces = repository.importCsv("shop_name,base_hourly_rate\r\n書店,1100")
+        assertEquals(1, workplaces.createdWorkplaces)
+        assertEquals(2, calls)
+    }
+
+    @Test
+    fun syncFromDisk_doesNotNotifyOnLocalChange() {
+        val file = newFile()
+        val gui = DesktopRepository(file)
+        val workplaceId = gui.addWorkplace(workplace())
+        gui.addShift(shift(workplaceId))
+
+        // 別インスタンス（MCP サーバー相当）が同じファイルへ追加する。
+        val other = DesktopRepository(file)
+        other.addShift(shift(workplaceId).copy(notes = "別プロセス追加"))
+
+        var calls = 0
+        gui.onLocalChange = { calls++ }
+        val synced = gui.syncFromDisk()
+        assertEquals(2, synced.shifts.size)
+        assertEquals("別プロセス追加", gui.data.value.shifts.last().notes)
+        assertEquals(0, calls)
+
+        // 変更のない 2 回目も通知しない。
+        gui.syncFromDisk()
+        assertEquals(0, calls)
+    }
+
+    @Test
+    fun onLocalChangeFailure_doesNotBreakSavingOrInMemoryUpdate() {
+        val file = newFile()
+        val repository = DesktopRepository(file)
+        var calls = 0
+        repository.onLocalChange = {
+            calls++
+            throw IllegalStateException("sync listener failed")
+        }
+
+        val workplaceId = repository.addWorkplace(workplace())
+        assertEquals(1, calls)
+        val shiftId = repository.addShift(shift(workplaceId))
+        assertEquals(2, calls)
+        assertEquals("通常シフト", repository.data.value.shifts.single().notes)
+
+        repository.updateShift(shift(workplaceId).copy(id = shiftId, notes = "更新後"))
+        assertEquals(3, calls)
+        assertEquals("更新後", repository.data.value.shifts.single().notes)
+        assertEquals("更新後", DesktopRepository(file).data.value.shifts.single().notes)
+
+        repository.deleteShift(shiftId)
+        assertEquals(4, calls)
+        assertTrue(repository.data.value.shifts.isEmpty())
+        assertTrue(DesktopRepository(file).data.value.shifts.isEmpty())
+        assertEquals(1, repository.data.value.workplaces.size)
+    }
 }
