@@ -94,6 +94,14 @@ class DesktopRepository(private val file: Path) {
     var loadWarning: String? = null
         private set
 
+    /**
+     * シフト・職場などローカルデータの変更が保存・反映された直後に呼ばれるリスナー。
+     * デスクトップアプリはここでカレンダーのデバウンス自動同期を予約する。
+     * [syncFromDisk]（別プロセスが書いた内容の取り込み）では呼ばれない。
+     */
+    @Volatile
+    var onLocalChange: (() -> Unit)? = null
+
     /** 最後に読み書きした data.json の内容。別プロセスによる変更検出に使う。 */
     private var lastSyncedBytes: ByteArray? = null
 
@@ -334,6 +342,8 @@ class DesktopRepository(private val file: Path) {
     private fun commit(newData: DesktopData) {
         persist(newData)
         _data.value = newData
+        // 保存とメモリ反映のあとに通知する。通知・同期側の例外でシフト保存自体を失敗させない。
+        runCatching { onLocalChange?.invoke() }
     }
 
     private fun toDesktopData(stored: StoredData): DesktopData = DesktopData(

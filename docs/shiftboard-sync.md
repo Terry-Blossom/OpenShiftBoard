@@ -1,6 +1,6 @@
 # OpenShiftBoard 同期設計（将来拡張）
 
-このドキュメントは、OpenShiftBoard の MVP 後に追加するクラウド同期・バックアップ・複数端末対応の設計方針をまとめたものです。MVP ではネットワーク通信を行わず、ローカルの JSON ファイルと CSV 入出力だけで完結します。v0.2.1 でオプトインの Google カレンダー連携（予定の追加）を実装し、v0.2.3 で時刻変更の更新とシフト削除への追従を追加しました。実装メモは「12. Google カレンダー連携（v0.2.3・オプトイン）」にあります。
+このドキュメントは、OpenShiftBoard の MVP 後に追加するクラウド同期・バックアップ・複数端末対応の設計方針をまとめたものです。MVP ではネットワーク通信を行わず、ローカルの JSON ファイルと CSV 入出力だけで完結します。v0.2.1 でオプトインの Google カレンダー連携（予定の追加）を実装し、v0.2.3 で時刻変更の更新とシフト削除への追従、v0.2.4 でシフト保存後のデバウンス自動同期を追加しました。実装メモは「12. Google カレンダー連携（v0.2.4・オプトイン）」にあります。
 
 ## 1. 現状（MVP スコープ）
 
@@ -8,7 +8,7 @@
 - 既定では外部送信を行わない。MCP サーバーも stdio のみで通信し、ネットワークポートを開かない。Google カレンダー連携（v0.2.1 以降）は既定オフのオプトインで、有効にしたときだけ OAuth のループバック受信（`127.0.0.1` の一時ポート）と Google Calendar API への HTTPS 通信を行う（→ 12章）。
 - バックアップ／移行は設定画面または MCP ツールの CSV エクスポート・インポートで手動実施する。
 - CSV 形式: エクスポートは従来の 6 列 `date,workplace,start,end,break_minutes,notes`（UTF-8、RFC 4180、BOM 付き CRLF）。インポートはこれに加えて、シフトボード Morphe パッチが出力する 14 列シフト CSV と勤務先 CSV（`shiftboard_workplaces_*.csv`）をヘッダーから自動判別して受け付ける（詳細は「11. CSV インポート仕様」）。
-- 複数端末・バックアップ向けのクラウド同期は未実装（2〜10章は将来の設計）。v0.2.3 までに実装済みのネットワーク機能は Google カレンダーへの予定の追加・更新・削除（オプトイン）のみ（→ 12章）。
+- 複数端末・バックアップ向けのクラウド同期は未実装（2〜10章は将来の設計）。v0.2.4 までに実装済みのネットワーク機能は Google カレンダーへの予定の追加・更新・削除とシフト保存後の自動反映（オプトイン）のみ（→ 12章）。
 
 ## 2. 設計原則
 
@@ -160,13 +160,13 @@ shop_id,shop_name,base_hourly_rate,night_premium_percent,transport_allowance,pay
 - MCP `import_csv` の応答: `importType`（`shifts` / `workplaces`）、`format`（`shift_legacy_6col` / `shiftboard_shifts_14col` / `shiftboard_workplaces`）、`importedCount`、`createdWorkplaces`、`updatedWorkplaces`、`errors`
 - GUI の結果ダイアログ: 取り込み形式、シフト数または作成／更新した職場数、スキップした行と理由を表示する
 
-## 12. Google カレンダー連携（v0.2.3・オプトイン）
+## 12. Google カレンダー連携（v0.2.4・オプトイン）
 
-OpenShiftBoard のシフトを Google カレンダーへ予定として追加する機能（A方式：重複スキップ・既存予定の変更／削除なし）の実装メモです。複数端末向けのクラウド同期（2〜10章）とは独立した機能です。
+OpenShiftBoard のシフトを Google カレンダーへ予定として追加・更新・削除する機能（A方式）と、シフト保存後に自動で反映するデバウンス同期（v0.2.4）の実装メモです。複数端末向けのクラウド同期（2〜10章）とは独立した機能です。
 
 ### 12.1 方針
 
-- **オプトイン**: `enabled = false` が既定。無効のときは起動時・定期・手動のいずれも外部 HTTP 通信を一切行わない（OAuth クライアントの取得すら行わず、スケジューラも開始しない）。
+- **オプトイン**: `enabled = false` が既定。無効のときは起動時・定期・手動・シフト保存後のいずれも外部 HTTP 通信を一切行わない（OAuth クライアントの取得すら行わず、スケジューラも開始しない）。
 - **A方式（v0.2.3 で更新・削除対応）**: 既存予定との照合で追加（POST）・時刻更新（PATCH）・削除（DELETE）を行う。追加する予定と更新する予定には `extendedProperties.private.osb = "1"` を付け、終日予定・キャンセル済み予定・タイトル不一致の予定・他職場の予定・過去の予定には触れない。
 - **依存最小化**: Google カレンダー SDK は追加しない。JDK 17 標準の `java.net.http.HttpClient`（HTTPS）、`com.sun.net.httpserver.HttpServer`（`127.0.0.1` ループバック）、`java.security.SecureRandom` / `MessageDigest`（PKCE）、既存の `kotlinx.serialization.json` のみで実装する。
 - **秘密情報をリポジトリに置かない**: クライアント ID／シークレットは `calendar-sync.json`、トークンは `calendar-oauth-token.json` に保存する。どちらもデータディレクトリ（`data.json` と同じフォルダ）内で、リポジトリには含めない。
@@ -181,12 +181,12 @@ OpenShiftBoard のシフトを Google カレンダーへ予定として追加す
 | `desktop/.../calendar/CalendarSyncStore.kt` | `calendar-sync.json`・`calendar-oauth-token.json` のアトミック読み書き、`client_secret_*.json` パーサー |
 | `desktop/.../calendar/GoogleOAuthClient.kt` | PKCE 生成、認証 URL 構築、`LoopbackReceiver`（`127.0.0.1:0`・`/callback`・180 秒タイムアウト）、認可コード交換・リフレッシュ、HTTP 抽象化 `OAuthHttpTransport` |
 | `desktop/.../calendar/GoogleCalendarApiClient.kt` | `CalendarApiClient` インターフェースと `HttpGoogleCalendarApiClient`（`GET /calendars/{id}/events` のページネーション、`POST` 追加、`PATCH` 時刻更新、`DELETE` 削除） |
-| `desktop/.../calendar/CalendarSyncService.kt` | `Mutex` 排他、無効時の通信ゼロ、トークン更新、差分適用、結果永続化、`StateFlow` 更新、自動反映スケジューラ、`OAuthTokenProvider` |
-| `desktop/.../data/DesktopRepository.kt` | `syncFromDisk()`（別プロセスが書き込んだ `data.json` との差分があるときだけ再パースして `data` を更新。ファイル欠落・破損時はメモリを維持） |
+| `desktop/.../calendar/CalendarSyncService.kt` | `Mutex` 排他、無効時の通信ゼロ、トークン更新、差分適用、結果永続化、`StateFlow` 更新、自動反映スケジューラ、シフト保存後のデバウンス自動同期（`scheduleSyncAfterChange`）、`OAuthTokenProvider` |
+| `desktop/.../data/DesktopRepository.kt` | `syncFromDisk()`（別プロセスが書き込んだ `data.json` との差分があるときだけ再パースして `data` を更新。ファイル欠落・破損時はメモリを維持）、ローカル変更フック `onLocalChange`（`commit` 後に通知、`syncFromDisk` では通知しない） |
 | `desktop/.../ui/SettingsScreen.kt` | 「Google カレンダー連携」セクション（状態・クライアント設定・連携／解除・今すぐ反映・自動反映） |
-| `desktop/.../ui/DesktopApp.kt` | `CalendarSyncService` の生成とライフサイクル（起動時／定期スケジューラ、`onDispose` で `stop()`） |
+| `desktop/.../ui/DesktopApp.kt` | `CalendarSyncService` の生成とライフサイクル（起動時／定期スケジューラ、`repository.onLocalChange` で保存後の自動同期を予約、`onDispose` でフック解除と `stop()`） |
 | `desktop/.../ui/FileDialogs.kt` | `client_secret_*.json` 選択ダイアログ |
-| `desktop/.../BuildInfo.kt` / `desktop/build.gradle.kts` | バージョン `0.2.3` |
+| `desktop/.../BuildInfo.kt` / `desktop/build.gradle.kts` | バージョン `0.2.4` |
 
 `ShiftLike` に `id`（既定 0）と `notes`（既定 `""`）の既定実装を追加した。既存の `ShiftRecord` はそのまま実装し、給与計算などには影響しない。
 
@@ -201,6 +201,16 @@ OpenShiftBoard のシフトを Google カレンダーへ予定として追加す
 7. `CalendarSyncPlanner.plan(shifts, workplaces, existing, fromDate)` で `toUpdate`（時刻更新）・`toDeleteIds`（削除）・`toCreate`（追加）と `skippedCount` を算出し、`toUpdate` を `updateEvent`（PATCH）→ `toDeleteIds` を `deleteEvent`（DELETE）→ `toCreate` を `createEvent`（POST）の順に適用する。
 8. 成功時は `lastSyncedAtEpochMs`・`lastSyncSummary`（`追加 N 件 / 更新 U 件 / 削除 D 件 / スキップ M 件`）・`lastError = null` を `calendar-sync.json` に保存し、`StateFlow` を更新する。失敗時は `lastError` を保存する。途中失敗しても次回は一致分をスキップし、残りの更新・削除・追加だけを行う（冪等）。
 9. HTTP 401 は `CalendarApiAuthException` として検出し、トークンを破棄して再認証を促す。
+
+#### 12.3.1 シフト保存後のデバウンス自動同期（v0.2.4）
+
+- `DesktopRepository.commit(newData)` は保存と `_data.value` 反映の直後に `runCatching { onLocalChange?.invoke() }` を呼ぶ。`addShift` / `updateShift`（メモ変更含む）/ `deleteShift` / `updateWorkplace` / `deleteWorkplace` / CSV インポートなど、すべてのローカル変更が対象。`syncFromDisk()` は `commit` を通らないため通知しない（同期中のループや不要な再同期は起きない）。通知側の例外は `runCatching` で握りつぶし、シフト保存自体を失敗させない。
+- `DesktopApp` は `DisposableEffect(repository, service)` で `repository.onLocalChange = { service.scheduleSyncAfterChange() }` を登録し、`onDispose` で `repository.onLocalChange = null` と `service.stop()` を行う。
+- `CalendarSyncService.scheduleSyncAfterChange()` は `enabled == false`・認証情報未設定・トークン未保存のときは何もしない（通信ゼロ・ジョブ起動なし）。
+- 有効ならサービス専用スコープの単一ワーカー（`debouncedSyncJob`）を起動し、最後の変更から `changeDebounceMs`（既定 `DEFAULT_CHANGE_SYNC_DEBOUNCE_MS = 1500L`、テストで短縮可能）静かになるまで待って `syncNow()` を 1 回だけ実行する。連続変更は待ち時間の計り直しで 1 回にまとめる。
+- ワーカーは `Mutex` を取ってから、その時点の要求版数を「反映済み」として確定し、最新データで差分同期する。同期中に届いた変更は版数が残るので、完了後にもう一度だけデバウンス待ち→追従同期を行う（多重実行なし・変更の取りこぼしなし・追従は 1 回にまとまる）。
+- 同期の失敗は `syncNowLocked()` が `lastError` / `state` に記録し、保存側へは例外を伝播させない（`CancellationException` のみ再スロー）。
+- `updateSettings` で `enabled == false` になったとき、`disconnectGoogle()`、`stop()` では `debouncedSyncJob` をキャンセルし、未処理の要求を捨てる。`startScheduler()` の再呼び出しではデバウンス自動同期を止めない（編集直後の予約を消さないため）。
 
 ### 12.4 OAuth 2.0（デスクトップアプリ・PKCE + ループバック）
 
@@ -262,8 +272,8 @@ OpenShiftBoard のシフトを Google カレンダーへ予定として追加す
 
 - `shared`: `CalendarSyncPlannerTest` — 通常・翌日跨ぎ・メモ有無・職場削除済み除外・NFKC/trim 正規化一致・オフセット違い同一時刻・終日/キャンセル無視・バッチ内重複・冪等性・期間範囲・0 件時 null に加え、v0.2.3 の時刻変更（開始のみ・終了のみ・両方・翌日跨ぎ）、シフト削除（過去予定は触らない・同日の別職場は触らない）、完全一致スキップ、終日／タイトル不一致／他職場／キャンセル済みは触らない、同日複数予定の開始一致優先・OSB 印優先・重複時の余剰削除、ドラフトと更新の `osb=1`、対象シフト 0 件＋`fromDate` での範囲返却と未来予定削除、`fromDate=null` での過去予定削除。
 - `desktop`: `CalendarSyncStoreTest` — 既定オフ、設定／トークンの保存・再読込・削除、破損時フォールバック、アトミック上書き、`client_secret_*.json`（installed / web / 不正 JSON / 欠落）。
-- `desktop`: `DesktopRepositoryTest` のうち `syncFromDisk` 関連 — 別インスタンス（MCP 相当）が書いた `data.json` の取り込み、ファイル欠落時にメモリ維持、破損ファイルを退避・変更せずメモリ維持。
-- `desktop`: `CalendarSyncServiceTest` — 無効時通信ゼロ（手動・スケジューラ）、初回全件 POST、2 回目全件スキップ、新規シフトの差分追加、別インスタンス（MCP 相当）が同じ `data.json` に追加したシフトを `syncNow()` が POST すること（初回・同期後の追加）、API エラー記録と回復、途中失敗後の冪等回復、期限切れリフレッシュ、有効トークン非更新、`invalid_grant` でトークン破棄と再認証メッセージ、`invalid_grant` 以外の更新エラーではトークン保持、トークン欠落、認証情報欠落、HTTP 401 で無効化、0 件でも一覧取得して変更なし、職場削除済み除外、状態遷移と連携解除、設定正規化、起動時スケジューラの 1 回実行と停止、設定変更後の再スケジュールで起動時同期を繰り返さないこと、v0.2.3 の時刻変更 PATCH・シフト削除 DELETE・最後の 1 件削除（対象シフト 0 件）・再実行の冪等性、`CalendarSyncResult` と `lastSyncSummary` の追加／更新／削除／スキップ件数。
+- `desktop`: `DesktopRepositoryTest` のうち `syncFromDisk` 関連 — 別インスタンス（MCP 相当）が書いた `data.json` の取り込み、ファイル欠落時にメモリ維持、破損ファイルを退避・変更せずメモリ維持。v0.2.4 の `onLocalChange` — シフト追加・更新（メモ変更含む）・削除、職場更新・削除、CSV インポートで通知、変更のない取り込みと `syncFromDisk` では通知しない、リスナーが例外を投げても保存とメモリ反映は成功する。
+- `desktop`: `CalendarSyncServiceTest` — 無効時通信ゼロ（手動・スケジューラ）、初回全件 POST、2 回目全件スキップ、新規シフトの差分追加、別インスタンス（MCP 相当）が同じ `data.json` に追加したシフトを `syncNow()` が POST すること（初回・同期後の追加）、API エラー記録と回復、途中失敗後の冪等回復、期限切れリフレッシュ、有効トークン非更新、`invalid_grant` でトークン破棄と再認証メッセージ、`invalid_grant` 以外の更新エラーではトークン保持、トークン欠落、認証情報欠落、HTTP 401 で無効化、0 件でも一覧取得して変更なし、職場削除済み除外、状態遷移と連携解除、設定正規化、起動時スケジューラの 1 回実行と停止、設定変更後の再スケジュールで起動時同期を繰り返さないこと、v0.2.3 の時刻変更 PATCH・シフト削除 DELETE・最後の 1 件削除（対象シフト 0 件）・再実行の冪等性、`CalendarSyncResult` と `lastSyncSummary` の追加／更新／削除／スキップ件数、v0.2.4 の保存後デバウンス自動同期（予約 1 回で追加・更新・削除が 1 回反映、連続予約の 1 回化、無効・未設定・未認証で通信ゼロ、失敗の記録と次回変更での回復、同期中の追従 1 回化、無効化・停止でのキャンセル、`startScheduler` 再呼び出しで予約を消さないこと）。
 - `desktop`: `GoogleOAuthClientTest` — PKCE 生成・S256、認証 URL パラメータ、コード交換・リフレッシュ、`invalid_grant`、ループバック受信（成功・state 不一致拒否・access_denied・タイムアウト）、ループバック経由の authorize 一連の流れ。
 - `desktop`: `GoogleCalendarApiClientTest` — ページネーションと予定解析、カレンダー ID エンコード、POST 本文と `extendedProperties.private.osb="1"`、空説明の省略、`extendedProperties.private` の読み取り、PATCH が `start` / `end` / `extendedProperties.private` のみを送ること、DELETE と 204／404／410 の扱い・500 の例外、401/403/500 の例外。
 - `desktop`: `DesktopAppUiTest` — 「Google カレンダー連携」セクションの表示、既定オフ、有効化・クライアント設定保存・未認証エラー表示・起動時自動反映・定期間隔選択・無効化の永続化。

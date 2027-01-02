@@ -35,7 +35,7 @@ compose.desktop {
             targetFormats(TargetFormat.Msi)
             modules("java.net.http", "jdk.httpserver")
             packageName = "OpenShiftBoard"
-            packageVersion = "0.2.3"
+            packageVersion = "0.2.4"
             description = "OpenShiftBoard desktop shift manager (with MCP server and Google Calendar sync)"
             vendor = "Terry Blossom"
             windows {
