@@ -760,8 +760,49 @@ class CalendarSyncServiceTest {
         assertEquals("2027-01-11T18:00:00+09:00", env.api.created.last().startDateTime)
     }
 
+    @Test
+    fun defaultIncludePastShiftsFalse_excludesPastShiftsAndSyncsTodayAndFuture() {
+        val env = newEnv()
+        val cafe = env.addWorkplace("カフェ")
+        env.addShift(cafe, LocalDate.of(2027, 1, 8), 9 * 60, 17 * 60, notes = "昨日")
+        env.addShift(cafe, LocalDate.of(2027, 1, 9), 9 * 60, 17 * 60, notes = "今日")
+        env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "明日")
+        env.saveTokens()
+        env.enable()
+
+        assertFalse(env.service.settings.value.includePastShifts)
+        val result = runBlocking { env.service.syncNow() }
+        assertNull(result.error)
+        assertEquals(2, result.addedCount)
+        assertEquals(0, result.skippedCount)
+        assertEquals(listOf("今日", "明日"), env.api.created.map { it.description })
+        val range = env.api.listRanges.single()
+        // 対象が 2027-01-09 .. 2027-01-10 -> timeMin = 2027-01-08 00:00 +09:00, timeMax = 2027-01-12 00:00 +09:00
+        assertEquals(Instant.parse("2027-01-07T15:00:00Z"), range.first)
+        assertEquals(Instant.parse("2027-01-11T15:00:00Z"), range.second)
+    }
+
+    @Test
+    fun includePastShiftsTrue_syncsPastShiftsToo() {
+        val env = newEnv()
+        val cafe = env.addWorkplace("カフェ")
+        env.addShift(cafe, LocalDate.of(2027, 1, 8), 9 * 60, 17 * 60, notes = "昨日")
+        env.addShift(cafe, LocalDate.of(2027, 1, 9), 9 * 60, 17 * 60, notes = "今日")
+        env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "明日")
+        env.saveTokens()
+        env.enable()
+        env.service.updateSettings(env.service.settings.value.copy(includePastShifts = true))
+
+        val result = runBlocking { env.service.syncNow() }
+        assertNull(result.error)
+        assertEquals(3, result.addedCount)
+        assertEquals(0, result.skippedCount)
+        assertEquals(listOf("昨日", "今日", "明日"), env.api.created.map { it.description })
+    }
+
     private companion object {
-        const val NOW_MS = 1_800_000_000_000L
+        // 2027-01-09T12:00:00+09:00 (2027-01-09T03:00:00Z) — jan10 / jan11 より前
+        const val NOW_MS = 1_799_463_600_000L
         const val NOW_SECONDS = NOW_MS / 1000L
     }
 }

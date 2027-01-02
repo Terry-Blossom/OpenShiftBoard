@@ -11,6 +11,7 @@ data class CalendarSyncSettings(
     val enabled: Boolean = false,
     val autoSyncOnStartup: Boolean = false,
     val autoSyncIntervalMinutes: Int = 0,
+    val includePastShifts: Boolean = false,
     val calendarId: String = "primary",
     val clientId: String = "",
     val clientSecret: String = "",

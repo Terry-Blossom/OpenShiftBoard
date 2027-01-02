@@ -33,8 +33,9 @@ compose.desktop {
         mainClass = "com.terryblossom.openshiftboard.desktop.MainKt"
         nativeDistributions {
             targetFormats(TargetFormat.Msi)
+            modules("java.net.http", "jdk.httpserver")
             packageName = "OpenShiftBoard"
-            packageVersion = "0.2.1"
+            packageVersion = "0.2.2"
             description = "OpenShiftBoard desktop shift manager (with MCP server and Google Calendar sync)"
             vendor = "Terry Blossom"
             windows {
