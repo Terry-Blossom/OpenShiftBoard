@@ -122,7 +122,7 @@ class DesktopAppUiTest {
         waitForIdle()
         onNodeWithText("CSVエクスポート").assertExists()
         onNodeWithText("CSVインポート").assertExists()
-        onNodeWithText("v0.2.2").assertExists()
+        onNodeWithText("v0.2.3").assertExists()
         onNodeWithText("AI連携（MCP）").assertExists()
         onNodeWithText("OpenShiftBoard.exe --mcp").assertExists()
         onNodeWithText("同期設計（docs/shiftboard-sync.md）").performScrollTo().performClick()

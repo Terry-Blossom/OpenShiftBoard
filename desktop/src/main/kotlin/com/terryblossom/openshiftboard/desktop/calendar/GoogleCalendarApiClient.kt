@@ -1,6 +1,7 @@
 package com.terryblossom.openshiftboard.desktop.calendar
 
 import com.terryblossom.openshiftboard.domain.CalendarEventDraft
+import com.terryblossom.openshiftboard.domain.CalendarEventUpdate
 import com.terryblossom.openshiftboard.domain.ExistingCalendarEvent
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
@@ -37,7 +38,7 @@ class CalendarApiAuthException(message: String) : CalendarApiException(message, 
 
 /**
  * カレンダー API のうち、このアプリが必要とする操作だけを定義する。
- * 既存予定の変更・削除（PUT / PATCH / DELETE）は意図的に持たない。
+ * 予定一覧（GET）・追加（POST）・時刻更新（PATCH）・削除（DELETE）を行う。
  */
 interface CalendarApiClient {
     fun listEvents(
@@ -52,11 +53,25 @@ interface CalendarApiClient {
         accessToken: String,
         draft: CalendarEventDraft,
     ): String
+
+    /** 既存予定の開始・終了時刻だけを更新する。タイトル・場所・説明は変更しない。 */
+    fun updateEvent(
+        calendarId: String,
+        accessToken: String,
+        update: CalendarEventUpdate,
+    )
+
+    /** 既存予定を削除する。すでに削除済み（HTTP 404 / 410）は成功として扱う。 */
+    fun deleteEvent(
+        calendarId: String,
+        accessToken: String,
+        eventId: String,
+    )
 }
 
 /**
  * JDK 標準 `java.net.http.HttpClient` による Google Calendar API v3 クライアント。
- * GET（予定一覧・ページネーション）と POST（予定追加）だけを送信する。
+ * GET（予定一覧・ページネーション）・POST（予定追加）・PATCH（時刻更新）・DELETE（予定削除）を送信する。
  */
 class HttpGoogleCalendarApiClient(
     private val baseUrl: String = DEFAULT_BASE_URL,
@@ -118,6 +133,11 @@ class HttpGoogleCalendarApiClient(
                 put("dateTime", draft.endDateTime)
                 put("timeZone", draft.timeZone)
             }
+            putJsonObject("extendedProperties") {
+                putJsonObject("private") {
+                    draft.privateProperties.forEach { (key, value) -> put(key, value) }
+                }
+            }
         }
         val request = HttpRequest.newBuilder(URI.create(eventsUrl(calendarId, emptyList())))
             .timeout(REQUEST_TIMEOUT)
@@ -132,12 +152,67 @@ class HttpGoogleCalendarApiClient(
         return (body?.get("id") as? JsonPrimitive)?.contentOrNull.orEmpty()
     }
 
+    override fun updateEvent(
+        calendarId: String,
+        accessToken: String,
+        update: CalendarEventUpdate,
+    ) {
+        // summary / location / description は送らない（Google 側の既存値をそのまま残す）。
+        val payload = buildJsonObject {
+            putJsonObject("start") {
+                put("dateTime", update.startDateTime)
+                put("timeZone", update.timeZone)
+            }
+            putJsonObject("end") {
+                put("dateTime", update.endDateTime)
+                put("timeZone", update.timeZone)
+            }
+            putJsonObject("extendedProperties") {
+                putJsonObject("private") {
+                    update.privateProperties.forEach { (key, value) -> put(key, value) }
+                }
+            }
+        }
+        val request = HttpRequest.newBuilder(URI.create(eventUrl(calendarId, update.eventId)))
+            .timeout(REQUEST_TIMEOUT)
+            .header("Authorization", "Bearer $accessToken")
+            .header("Content-Type", "application/json; charset=UTF-8")
+            .header("Accept", "application/json")
+            .method("PATCH", HttpRequest.BodyPublishers.ofString(payload.toString(), Charsets.UTF_8))
+            .build()
+        val response = send(request)
+        ensureSuccess(response)
+    }
+
+    override fun deleteEvent(
+        calendarId: String,
+        accessToken: String,
+        eventId: String,
+    ) {
+        val request = HttpRequest.newBuilder(URI.create(eventUrl(calendarId, eventId)))
+            .timeout(REQUEST_TIMEOUT)
+            .header("Authorization", "Bearer $accessToken")
+            .header("Accept", "application/json")
+            .DELETE()
+            .build()
+        val response = send(request)
+        val status = response.statusCode()
+        // 既に削除済み（404 Not Found / 410 Gone）なら目的は達成済みなので成功として扱う。
+        if (status == 404 || status == 410) return
+        ensureSuccess(response)
+    }
+
     private fun eventsUrl(calendarId: String, query: List<Pair<String, String>>): String {
         val encodedId = urlEncode(calendarId)
         val base = baseUrl.trimEnd('/')
         val queryString = query.joinToString("&") { (key, value) -> "${urlEncode(key)}=${urlEncode(value)}" }
         val suffix = if (queryString.isEmpty()) "" else "?$queryString"
         return "$base/calendars/$encodedId/events$suffix"
+    }
+
+    private fun eventUrl(calendarId: String, eventId: String): String {
+        val base = baseUrl.trimEnd('/')
+        return "$base/calendars/${urlEncode(calendarId)}/events/${urlEncode(eventId)}"
     }
 
     private fun send(request: HttpRequest): HttpResponse<String> {
@@ -206,6 +281,7 @@ class HttpGoogleCalendarApiClient(
         val endDate = (end?.get("date") as? JsonPrimitive)?.contentOrNull?.takeIf { it.isNotBlank() }
         val isAllDay = startDateTime == null || endDateTime == null || startDate != null || endDate != null
         val cancelled = status.equals("cancelled", ignoreCase = true)
+        val privateProperties = parsePrivateProperties(obj)
         val startInstant = startDateTime?.let { parseGoogleInstant(it) } ?: startDate?.let { parseGoogleDateStartInstant(it) }
         val endInstant = endDateTime?.let { parseGoogleInstant(it) } ?: endDate?.let { parseGoogleDateStartInstant(it) }
         if (startInstant == null || endInstant == null) {
@@ -217,6 +293,7 @@ class HttpGoogleCalendarApiClient(
                 endInstant = Instant.EPOCH,
                 isAllDay = true,
                 isCancelled = cancelled,
+                privateProperties = privateProperties,
             )
         }
         return ExistingCalendarEvent(
@@ -226,7 +303,20 @@ class HttpGoogleCalendarApiClient(
             endInstant = endInstant,
             isAllDay = isAllDay,
             isCancelled = cancelled,
+            privateProperties = privateProperties,
         )
+    }
+
+    /** `extendedProperties.private` を Map として読む（文字列以外の値は無視）。 */
+    private fun parsePrivateProperties(obj: JsonObject): Map<String, String> {
+        val extended = obj["extendedProperties"] as? JsonObject ?: return emptyMap()
+        val private = extended["private"] as? JsonObject ?: return emptyMap()
+        val result = LinkedHashMap<String, String>()
+        for ((key, value) in private) {
+            val text = (value as? JsonPrimitive)?.contentOrNull
+            if (text != null) result[key] = text
+        }
+        return result
     }
 
     companion object {

@@ -668,9 +668,10 @@ private fun CalendarSyncSection(
             )
             Spacer(Modifier.height(4.dp))
             Text(
-                text = "全職場のシフトを、職場名のタイトル・場所、シフトのメモを説明にした時刻付き予定（Asia/Tokyo）として追加します。" +
+                text = "全職場のシフトを、職場名のタイトル・場所、シフトのメモを説明にした時刻付き予定（Asia/Tokyo）として追加・更新・削除します。" +
                     "既定では今日以降（Asia/Tokyo）のシフトのみを対象とします。" +
-                    "同じタイトル・開始・終了の予定が既にあればスキップします。既存の予定の変更・削除は行いません。",
+                    "同じタイトル・開始・終了の予定が既にあればスキップし、時刻が変わった予定は更新、削除したシフトの予定は削除します。" +
+                    "終日予定・タイトルが職場名と一致しない予定・他の職場の予定には触れません。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -711,7 +712,7 @@ private fun CalendarSyncSection(
                             val result = calendarService.syncNow()
                             if (result.isSuccess) {
                                 onMessage(
-                                    "Google カレンダーへ反映しました: ${result.addedCount}件追加 / ${result.skippedCount}件スキップ",
+                                    "Google カレンダーへ反映しました: ${result.addedCount}件追加 / ${result.updatedCount}件更新 / ${result.deletedCount}件削除 / ${result.skippedCount}件スキップ",
                                 )
                             } else {
                                 onMessage(result.error ?: "Google カレンダーへの反映に失敗しました。")
