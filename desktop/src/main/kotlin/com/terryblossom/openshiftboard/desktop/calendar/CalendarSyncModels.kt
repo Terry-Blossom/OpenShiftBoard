@@ -51,6 +51,8 @@ data class CalendarSyncResult(
     val skippedCount: Int,
     val syncedAtEpochMs: Long,
     val error: String? = null,
+    val updatedCount: Int = 0,
+    val deletedCount: Int = 0,
 ) {
     val isSuccess: Boolean get() = error == null
 }

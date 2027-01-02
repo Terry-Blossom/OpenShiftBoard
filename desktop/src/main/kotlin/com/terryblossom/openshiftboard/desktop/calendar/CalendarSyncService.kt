@@ -94,11 +94,12 @@ class OAuthTokenProvider(
 }
 
 /**
- * OpenShiftBoard のシフトを Google カレンダーへ追加する同期サービス。
+ * OpenShiftBoard のシフトを Google カレンダーへ同期（追加・更新・削除）するサービス。
  *
  * - `Mutex` で同期の同時実行を防ぐ。
  * - `enabled == false` のときはトークン取得・API 呼び出しを一切行わず、通信ゼロで返る。
- * - 既存予定の変更・削除は行わず、重複しない予定だけを POST する（冪等）。
+ * - 有効・設定済み・認証済みなら必ず一覧を取得して差分を計画し、追加（POST）・時刻更新（PATCH）・削除（DELETE）する（冪等）。
+ * - 対象シフトが 0 件でも一覧を取得し、管理対象の残存予定を削除できる。
  * - 成功・失敗は `calendar-sync.json` に永続化し、UI 用の [state] を更新する。
  */
 class CalendarSyncService(
@@ -216,32 +217,46 @@ class CalendarSyncService(
             Instant.ofEpochMilli(clock()).atZone(ZoneId.of(CalendarSyncPlanner.TIME_ZONE_ID)).toLocalDate()
         }
         val probe = CalendarSyncPlanner.plan(data.shifts, data.workplaces, emptyList(), fromDate = fromDate)
+        // 対象シフトが 0 件（最後のシフトを削除した場合を含む）でも一覧を取得して、残った管理対象予定を削除する。
+        val accessToken = tokenProvider.validAccessToken(current)
+        val existing = apiClient.listEvents(current.calendarId, accessToken, probe.timeMin, probe.timeMax)
+        val plan = CalendarSyncPlanner.plan(data.shifts, data.workplaces, existing, fromDate = fromDate)
         var added = 0
-        var skipped = 0
-        if (probe.toCreate.isNotEmpty()) {
-            val accessToken = tokenProvider.validAccessToken(current)
-            val existing = apiClient.listEvents(current.calendarId, accessToken, probe.timeMin, probe.timeMax)
-            val plan = CalendarSyncPlanner.plan(data.shifts, data.workplaces, existing, fromDate = fromDate)
-            skipped = plan.skippedCount
-            for (draft in plan.toCreate) {
-                apiClient.createEvent(current.calendarId, accessToken, draft)
-                added++
-            }
+        var updated = 0
+        var deleted = 0
+        val skipped = plan.skippedCount
+        for (update in plan.toUpdate) {
+            apiClient.updateEvent(current.calendarId, accessToken, update)
+            updated++
         }
-        // 対象シフトが 0 件のときは probe.toCreate が空になり、通信せずに成功として記録する。
+        for (eventId in plan.toDeleteIds) {
+            apiClient.deleteEvent(current.calendarId, accessToken, eventId)
+            deleted++
+        }
+        for (draft in plan.toCreate) {
+            apiClient.createEvent(current.calendarId, accessToken, draft)
+            added++
+        }
         val now = clock()
-        val summary = "追加 $added 件 / スキップ $skipped 件"
+        val summary = "追加 $added 件 / 更新 $updated 件 / 削除 $deleted 件 / スキップ $skipped 件"
         val prev = _settings.value
-        val updated = prev.copy(
+        val updatedSettings = prev.copy(
             lastSyncedAtEpochMs = now,
             lastSyncSummary = summary,
             lastError = null,
         )
-        runCatching { store.saveSettings(updated) }
-        _settings.value = updated
+        runCatching { store.saveSettings(updatedSettings) }
+        _settings.value = updatedSettings
         _state.update { it.copy(isSyncing = false) }
         refreshState()
-        return CalendarSyncResult(addedCount = added, skippedCount = skipped, syncedAtEpochMs = now, error = null)
+        return CalendarSyncResult(
+            addedCount = added,
+            skippedCount = skipped,
+            syncedAtEpochMs = now,
+            error = null,
+            updatedCount = updated,
+            deletedCount = deleted,
+        )
     }
 
     /** 「Google アカウントで連携」。成功したら true。失敗理由は [state] の `lastError` に日本語で入る。 */

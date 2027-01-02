@@ -1,14 +1,14 @@
 # OpenShiftBoard 同期設計（将来拡張）
 
-このドキュメントは、OpenShiftBoard の MVP 後に追加するクラウド同期・バックアップ・複数端末対応の設計方針をまとめたものです。MVP ではネットワーク通信を行わず、ローカルの JSON ファイルと CSV 入出力だけで完結します。v0.2.1 でオプトインの Google カレンダー連携（予定の追加のみ）を実装しました。実装メモは「12. Google カレンダー連携（v0.2.1・オプトイン）」にあります。
+このドキュメントは、OpenShiftBoard の MVP 後に追加するクラウド同期・バックアップ・複数端末対応の設計方針をまとめたものです。MVP ではネットワーク通信を行わず、ローカルの JSON ファイルと CSV 入出力だけで完結します。v0.2.1 でオプトインの Google カレンダー連携（予定の追加）を実装し、v0.2.3 で時刻変更の更新とシフト削除への追従を追加しました。実装メモは「12. Google カレンダー連携（v0.2.3・オプトイン）」にあります。
 
 ## 1. 現状（MVP スコープ）
 
 - データはローカルストレージの `%APPDATA%\OpenShiftBoard\data.json`（環境変数 `OPENSHIFTBOARD_DATA_DIR` / `--data-dir` で変更可）にのみ保存する。
-- 既定では外部送信を行わない。MCP サーバーも stdio のみで通信し、ネットワークポートを開かない。v0.2.1 の Google カレンダー連携は既定オフのオプトインで、有効にしたときだけ OAuth のループバック受信（`127.0.0.1` の一時ポート）と Google Calendar API への HTTPS 通信を行う（→ 12章）。
+- 既定では外部送信を行わない。MCP サーバーも stdio のみで通信し、ネットワークポートを開かない。Google カレンダー連携（v0.2.1 以降）は既定オフのオプトインで、有効にしたときだけ OAuth のループバック受信（`127.0.0.1` の一時ポート）と Google Calendar API への HTTPS 通信を行う（→ 12章）。
 - バックアップ／移行は設定画面または MCP ツールの CSV エクスポート・インポートで手動実施する。
 - CSV 形式: エクスポートは従来の 6 列 `date,workplace,start,end,break_minutes,notes`（UTF-8、RFC 4180、BOM 付き CRLF）。インポートはこれに加えて、シフトボード Morphe パッチが出力する 14 列シフト CSV と勤務先 CSV（`shiftboard_workplaces_*.csv`）をヘッダーから自動判別して受け付ける（詳細は「11. CSV インポート仕様」）。
-- 複数端末・バックアップ向けのクラウド同期は未実装（2〜10章は将来の設計）。v0.2.1 で実装済みのネットワーク機能は Google カレンダーへの予定追加（オプトイン）のみ（→ 12章）。
+- 複数端末・バックアップ向けのクラウド同期は未実装（2〜10章は将来の設計）。v0.2.3 までに実装済みのネットワーク機能は Google カレンダーへの予定の追加・更新・削除（オプトイン）のみ（→ 12章）。
 
 ## 2. 設計原則
 
@@ -160,14 +160,14 @@ shop_id,shop_name,base_hourly_rate,night_premium_percent,transport_allowance,pay
 - MCP `import_csv` の応答: `importType`（`shifts` / `workplaces`）、`format`（`shift_legacy_6col` / `shiftboard_shifts_14col` / `shiftboard_workplaces`）、`importedCount`、`createdWorkplaces`、`updatedWorkplaces`、`errors`
 - GUI の結果ダイアログ: 取り込み形式、シフト数または作成／更新した職場数、スキップした行と理由を表示する
 
-## 12. Google カレンダー連携（v0.2.1・オプトイン）
+## 12. Google カレンダー連携（v0.2.3・オプトイン）
 
 OpenShiftBoard のシフトを Google カレンダーへ予定として追加する機能（A方式：重複スキップ・既存予定の変更／削除なし）の実装メモです。複数端末向けのクラウド同期（2〜10章）とは独立した機能です。
 
 ### 12.1 方針
 
 - **オプトイン**: `enabled = false` が既定。無効のときは起動時・定期・手動のいずれも外部 HTTP 通信を一切行わない（OAuth クライアントの取得すら行わず、スケジューラも開始しない）。
-- **A方式**: 既存予定との照合で追加分だけを POST する。既存予定の変更・削除は行わない（`PUT` / `PATCH` / `DELETE` を送るコードを持たない）。
+- **A方式（v0.2.3 で更新・削除対応）**: 既存予定との照合で追加（POST）・時刻更新（PATCH）・削除（DELETE）を行う。追加する予定と更新する予定には `extendedProperties.private.osb = "1"` を付け、終日予定・キャンセル済み予定・タイトル不一致の予定・他職場の予定・過去の予定には触れない。
 - **依存最小化**: Google カレンダー SDK は追加しない。JDK 17 標準の `java.net.http.HttpClient`（HTTPS）、`com.sun.net.httpserver.HttpServer`（`127.0.0.1` ループバック）、`java.security.SecureRandom` / `MessageDigest`（PKCE）、既存の `kotlinx.serialization.json` のみで実装する。
 - **秘密情報をリポジトリに置かない**: クライアント ID／シークレットは `calendar-sync.json`、トークンは `calendar-oauth-token.json` に保存する。どちらもデータディレクトリ（`data.json` と同じフォルダ）内で、リポジトリには含めない。
 - スコープは最小権限の `https://www.googleapis.com/auth/calendar.events`。
@@ -176,17 +176,17 @@ OpenShiftBoard のシフトを Google カレンダーへ予定として追加す
 
 | ファイル | 役割 |
 | --- | --- |
-| `shared/.../domain/CalendarSyncPlanner.kt` | 予定下書き生成・重複判定・同期計画（純 Kotlin、テスト容易）。`CalendarEventDraft` / `ExistingCalendarEvent` / `CalendarSyncPlan` |
+| `shared/.../domain/CalendarSyncPlanner.kt` | 予定下書き生成・対応付け・同期計画（純 Kotlin、テスト容易）。`CalendarEventDraft` / `ExistingCalendarEvent` / `CalendarEventUpdate` / `CalendarSyncPlan`、OSB 管理印 `OSB_MARKER_KEY = "osb"` / `OSB_MARKER_VALUE = "1"` |
 | `desktop/.../calendar/CalendarSyncModels.kt` | `CalendarSyncSettings` / `OAuthTokens` / `CalendarSyncResult` / `CalendarSyncState` / `CalendarSyncStatus` |
 | `desktop/.../calendar/CalendarSyncStore.kt` | `calendar-sync.json`・`calendar-oauth-token.json` のアトミック読み書き、`client_secret_*.json` パーサー |
 | `desktop/.../calendar/GoogleOAuthClient.kt` | PKCE 生成、認証 URL 構築、`LoopbackReceiver`（`127.0.0.1:0`・`/callback`・180 秒タイムアウト）、認可コード交換・リフレッシュ、HTTP 抽象化 `OAuthHttpTransport` |
-| `desktop/.../calendar/GoogleCalendarApiClient.kt` | `CalendarApiClient` インターフェースと `HttpGoogleCalendarApiClient`（`GET /calendars/{id}/events` のページネーション、`POST /calendars/{id}/events`） |
+| `desktop/.../calendar/GoogleCalendarApiClient.kt` | `CalendarApiClient` インターフェースと `HttpGoogleCalendarApiClient`（`GET /calendars/{id}/events` のページネーション、`POST` 追加、`PATCH` 時刻更新、`DELETE` 削除） |
 | `desktop/.../calendar/CalendarSyncService.kt` | `Mutex` 排他、無効時の通信ゼロ、トークン更新、差分適用、結果永続化、`StateFlow` 更新、自動反映スケジューラ、`OAuthTokenProvider` |
 | `desktop/.../data/DesktopRepository.kt` | `syncFromDisk()`（別プロセスが書き込んだ `data.json` との差分があるときだけ再パースして `data` を更新。ファイル欠落・破損時はメモリを維持） |
 | `desktop/.../ui/SettingsScreen.kt` | 「Google カレンダー連携」セクション（状態・クライアント設定・連携／解除・今すぐ反映・自動反映） |
 | `desktop/.../ui/DesktopApp.kt` | `CalendarSyncService` の生成とライフサイクル（起動時／定期スケジューラ、`onDispose` で `stop()`） |
 | `desktop/.../ui/FileDialogs.kt` | `client_secret_*.json` 選択ダイアログ |
-| `desktop/.../BuildInfo.kt` / `desktop/build.gradle.kts` | バージョン `0.2.1` |
+| `desktop/.../BuildInfo.kt` / `desktop/build.gradle.kts` | バージョン `0.2.3` |
 
 `ShiftLike` に `id`（既定 0）と `notes`（既定 `""`）の既定実装を追加した。既存の `ShiftRecord` はそのまま実装し、給与計算などには影響しない。
 
@@ -195,11 +195,11 @@ OpenShiftBoard のシフトを Google カレンダーへ予定として追加す
 1. `Mutex.withLock` で同期を排他する（スケジューラと手動実行が重なっても二重登録しない）。
 2. `enabled == false` なら通信ゼロで「無効」エラーを返す。クライアント ID／シークレット未入力・トークン未保存もそれぞれ日本語エラーを返し、ネットワークには出ない。
 3. `repository.syncFromDisk()` で `data.json` の最新内容を取り込み、最新の職場・シフトを取得する。GUI 起動後に別プロセス（MCP サーバー）が追加・変更したシフトもここで反映される。`syncFromDisk()` は、ファイルが無ければメモリ上のデータを維持し、最後に読み書きした内容とバイト列が同じなら再パースしない。壊れた JSON はファイルを退避・変更せず、例外も投げずにメモリ上の既存データを維持する。
-4. `CalendarSyncPlanner.plan(shifts, workplaces, emptyList())` で対象シフトの有無と取得期間 `timeMin` / `timeMax` を得る。対象が 0 件なら API を呼ばず「追加 0 件 / スキップ 0 件」で成功記録する。
+4. 対象期間 `fromDate` を決める（`includePastShifts == false` なら今日（Asia/Tokyo）、`true` なら `null`）。`CalendarSyncPlanner.plan(shifts, workplaces, emptyList(), fromDate)` で取得期間 `timeMin` / `timeMax` を得る。有効・設定済み・認証済みなら対象シフト 0 件でも必ず一覧を取得して残存予定を削除できるよう、`fromDate != null` のときは `fromDate - 1 日 00:00` 〜 `max(fromDate + 400 日, 最終シフト日 + 2 日) 00:00`（Asia/Tokyo）を返す。`fromDate == null` で対象 0 件なら `null` / `null`。
 5. `OAuthTokenProvider.validAccessToken` でアクセストークンを取得する。有効期限の 60 秒前から `refresh_token` で更新し、更新結果を保存する（応答に `refresh_token` が無ければ既存値を維持）。`invalid_grant` のときだけトークンを破棄して再認証を促す日本語エラーを記録する。それ以外の更新エラー（一時的な通信障害・HTTP 5xx など）ではトークンを保持したままエラーを返し、次回の同期で再試行できる。
-6. `listEvents` で対象期間の既存予定を取得する（`singleEvents=true&maxResults=2500&timeMin=...&timeMax=...`、`nextPageToken` で全ページ）。
-7. `CalendarSyncPlanner.plan(shifts, workplaces, existing)` で `toCreate` と `skippedCount` を算出し、`toCreate` だけを `createEvent`（POST）する。
-8. 成功時は `lastSyncedAtEpochMs`・`lastSyncSummary`（`追加 N 件 / スキップ M 件`）・`lastError = null` を `calendar-sync.json` に保存し、`StateFlow` を更新する。失敗時は `lastError` を保存する。途中失敗しても次回は作成済みをスキップして残りだけ追加する（冪等）。
+6. `listEvents` で対象期間の既存予定を取得する（`singleEvents=true&maxResults=2500&timeMin=...&timeMax=...`、`nextPageToken` で全ページ、`extendedProperties.private` も読み取る）。
+7. `CalendarSyncPlanner.plan(shifts, workplaces, existing, fromDate)` で `toUpdate`（時刻更新）・`toDeleteIds`（削除）・`toCreate`（追加）と `skippedCount` を算出し、`toUpdate` を `updateEvent`（PATCH）→ `toDeleteIds` を `deleteEvent`（DELETE）→ `toCreate` を `createEvent`（POST）の順に適用する。
+8. 成功時は `lastSyncedAtEpochMs`・`lastSyncSummary`（`追加 N 件 / 更新 U 件 / 削除 D 件 / スキップ M 件`）・`lastError = null` を `calendar-sync.json` に保存し、`StateFlow` を更新する。失敗時は `lastError` を保存する。途中失敗しても次回は一致分をスキップし、残りの更新・削除・追加だけを行う（冪等）。
 9. HTTP 401 は `CalendarApiAuthException` として検出し、トークンを破棄して再認証を促す。
 
 ### 12.4 OAuth 2.0（デスクトップアプリ・PKCE + ループバック）
@@ -228,17 +228,27 @@ OpenShiftBoard のシフトを Google カレンダーへ予定として追加す
 - `start.dateTime` / `end.dateTime`: `Asia/Tokyo` の RFC 3339（`2027-01-10T09:00:00+09:00` 形式）。`timeZone = "Asia/Tokyo"`。終日予定にはしない。
 - 翌日跨ぎは `ShiftTime.endAbsoluteMinute(start, end)` に従い、`end < start` なら翌日終了（例: 22:00〜05:00 → 翌日 05:00）。
 - 職場が削除済みのシフトは対象外。並び順は日付・開始分・シフト ID で安定化する。
-- `timeMin` / `timeMax`: 対象シフトの最小日 −1 日 〜 最大日 +2 日（`Asia/Tokyo` の 0:00 を Instant にしたもの）。対象 0 件なら `null`。
-- 重複キー: `(normalizeSummary(title), startInstant.epochSecond, endInstant.epochSecond)`。`normalizeSummary` は NFKC + `trim()`（全角／半角・前後空白の揺れを吸収）。オフセットが違うだけの同一時刻（`Z` と `+09:00`）は epochSecond で一致する。
-- `ExistingCalendarEvent.isAllDay` または `isCancelled`（Google の `status == "cancelled"`）は照合対象外。終日は `start.date` / `end.date`、または `dateTime` 欠落から判定する。
-- 既存予定のキー集合を作り、下書きを順に検査して、未登録のキーだけを `toCreate` に入れる（同じバッチ内の重複もスキップ）。`skippedCount` は既存・バッチ内の両方のスキップ数。
+- 追加する下書き（`CalendarEventDraft`）には `privateProperties = OSB_PRIVATE_PROPERTIES`（`{"osb":"1"}`）を付け、API では `extendedProperties.private` として送る。`ExistingCalendarEvent.privateProperties` は `extendedProperties.private` を読み、`isOsbManaged` は `private["osb"] == "1"`。
+- `timeMin` / `timeMax`: `fromDate != null` のとき `timeMin = fromDate − 1 日 00:00`、`timeMax = max(fromDate + 400 日, 最終シフト日 + 2 日) 00:00`（Asia/Tokyo の Instant。対象シフト 0 件でも返す）。`fromDate == null` のとき対象シフトがあれば最小日 −1 日 〜 最大日 +2 日、0 件なら `null` / `null`。
+- 正規化タイトル: `normalizeSummary` は NFKC + `trim()`（全角／半角・前後空白の揺れを吸収）。オフセットが違うだけの同一時刻（`Z` と `+09:00`）は epochSecond で一致する。
+- 誤操作防止:
+  - `isAllDay` または `isCancelled`（Google の `status == "cancelled"`）は追加・更新・削除すべての照合対象外。終日は `start.date` / `end.date`、または `dateTime` 欠落から判定する。
+  - 既存予定の管理対象は「時刻付き・未キャンセル・タイトル（NFKC + trim）が登録済み職場名と一致・`fromDate == null` または `startInstant` の Asia/Tokyo 日付が `fromDate` 以降」のみ。タイトル不一致・他職場・過去の予定には触らない。
+- 対応付けアルゴリズム:
+  1. 同じバッチ内の完全重複シフト（正規化タイトル＋開始 epochSecond＋終了 epochSecond）は、先頭（日付・開始分・ID 順）を残して残りを `skippedCount++`。
+  2. 対象シフトと管理対象既存予定を `(date: LocalDate, normalizedSummary)` でグループ化する。シフトの `date` はシフト日、既存予定は `startInstant` を Asia/Tokyo にした日付。
+  3. 各グループ内で次の順に消費する: (a) 開始・終了 epochSecond が両方一致 → 何もせずスキップ（`skippedCount++`）、(b) 残りのうち開始 epochSecond が一致（同値なら `isOsbManaged` 優先・ID 昇順）→ 終了時刻変更として `toUpdate`、(c) 残りのシフトと既存予定を開始昇順（同値なら `isOsbManaged` 優先、さらに ID 昇順）に 1 対 1 対応付け → `toUpdate`、(d) 余ったシフト → `toCreate`、(e) 余った既存予定 → `toDeleteIds`。
+  - `CalendarEventUpdate` は `eventId`・`startDateTime`・`endDateTime`・`timeZone`・`privateProperties`（既定 `{"osb":"1"}`）を持ち、PATCH では `start` / `end` / `extendedProperties.private` だけを送る（`summary` / `location` / `description` は送らず既存値を壊さない）。
 
 ### 12.7 API クライアント（`HttpGoogleCalendarApiClient`）
 
 - `GET {base}/calendars/{calendarId}/events?singleEvents=true&maxResults=2500&timeMin=...&timeMax=...&pageToken=...`。`calendarId` は URL エンコード（例: `otetcham@gmail.com` → `otetcham%40gmail.com`）。`timeMin` / `timeMax` は `DateTimeFormatter.ISO_INSTANT`（UTC の `Z`）。最大 100 ページで打ち切る。
-- `POST {base}/calendars/{calendarId}/events`。本文は `summary`・（空でない場合のみ）`location` / `description`・`start {dateTime, timeZone}`・`end {dateTime, timeZone}`。
-- エラーは日本語の `CalendarApiException`（HTTP 401 は `CalendarApiAuthException`）。403 は Calendar API 有効化・同意画面のテストユーザーを確認するヒント、404 はカレンダー ID の確認、429 は利用上限を案内する。
-- インターフェースは `listEvents` と `createEvent` のみ。`PUT` / `PATCH` / `DELETE` は実装しない。
+- `POST {base}/calendars/{calendarId}/events`。本文は `summary`・（空でない場合のみ）`location` / `description`・`start {dateTime, timeZone}`・`end {dateTime, timeZone}`・`extendedProperties { private: draft.privateProperties }`。
+- `PATCH {base}/calendars/{calendarId}/events/{eventId}`。本文は `start {dateTime, timeZone}`・`end {dateTime, timeZone}`・`extendedProperties { private }` のみで、`summary` / `location` / `description` は含めない（既存のタイトル・場所・説明を壊さない）。
+- `DELETE {base}/calendars/{calendarId}/events/{eventId}`。HTTP 404 / 410 は既に削除済みとして安全に無視し、成功として戻る。
+- `GET` の `parseExistingEvent` は `extendedProperties.private` を Map として読み取り、`ExistingCalendarEvent.privateProperties` に格納する。
+- エラーは日本語の `CalendarApiException`（HTTP 401 は `CalendarApiAuthException`）。403 は Calendar API 有効化・同意画面のテストユーザーを確認するヒント、404 はカレンダーが見つからない旨、429 は利用上限を案内する。
+- インターフェースは `listEvents`・`createEvent`・`updateEvent`・`deleteEvent` の 4 操作。
 
 ### 12.8 UI とライフサイクル
 
@@ -250,17 +260,17 @@ OpenShiftBoard のシフトを Google カレンダーへ予定として追加す
 
 ### 12.9 テスト
 
-- `shared`: `CalendarSyncPlannerTest` — 通常・翌日跨ぎ・メモ有無・職場削除済み除外・NFKC/trim 正規化一致・オフセット違い同一時刻・終日/キャンセル無視・バッチ内重複・冪等性・期間範囲・0 件時 null。
+- `shared`: `CalendarSyncPlannerTest` — 通常・翌日跨ぎ・メモ有無・職場削除済み除外・NFKC/trim 正規化一致・オフセット違い同一時刻・終日/キャンセル無視・バッチ内重複・冪等性・期間範囲・0 件時 null に加え、v0.2.3 の時刻変更（開始のみ・終了のみ・両方・翌日跨ぎ）、シフト削除（過去予定は触らない・同日の別職場は触らない）、完全一致スキップ、終日／タイトル不一致／他職場／キャンセル済みは触らない、同日複数予定の開始一致優先・OSB 印優先・重複時の余剰削除、ドラフトと更新の `osb=1`、対象シフト 0 件＋`fromDate` での範囲返却と未来予定削除、`fromDate=null` での過去予定削除。
 - `desktop`: `CalendarSyncStoreTest` — 既定オフ、設定／トークンの保存・再読込・削除、破損時フォールバック、アトミック上書き、`client_secret_*.json`（installed / web / 不正 JSON / 欠落）。
 - `desktop`: `DesktopRepositoryTest` のうち `syncFromDisk` 関連 — 別インスタンス（MCP 相当）が書いた `data.json` の取り込み、ファイル欠落時にメモリ維持、破損ファイルを退避・変更せずメモリ維持。
-- `desktop`: `CalendarSyncServiceTest` — 無効時通信ゼロ（手動・スケジューラ）、初回全件 POST、2 回目全件スキップ、新規シフトの差分追加、別インスタンス（MCP 相当）が同じ `data.json` に追加したシフトを `syncNow()` が POST すること（初回・同期後の追加）、API エラー記録と回復、途中失敗後の冪等回復、期限切れリフレッシュ、有効トークン非更新、`invalid_grant` でトークン破棄と再認証メッセージ、`invalid_grant` 以外の更新エラーではトークン保持、トークン欠落、認証情報欠落、HTTP 401 で無効化、0 件成功、職場削除済み除外、状態遷移と連携解除、設定正規化、起動時スケジューラの 1 回実行と停止、設定変更後の再スケジュールで起動時同期を繰り返さないこと。
+- `desktop`: `CalendarSyncServiceTest` — 無効時通信ゼロ（手動・スケジューラ）、初回全件 POST、2 回目全件スキップ、新規シフトの差分追加、別インスタンス（MCP 相当）が同じ `data.json` に追加したシフトを `syncNow()` が POST すること（初回・同期後の追加）、API エラー記録と回復、途中失敗後の冪等回復、期限切れリフレッシュ、有効トークン非更新、`invalid_grant` でトークン破棄と再認証メッセージ、`invalid_grant` 以外の更新エラーではトークン保持、トークン欠落、認証情報欠落、HTTP 401 で無効化、0 件でも一覧取得して変更なし、職場削除済み除外、状態遷移と連携解除、設定正規化、起動時スケジューラの 1 回実行と停止、設定変更後の再スケジュールで起動時同期を繰り返さないこと、v0.2.3 の時刻変更 PATCH・シフト削除 DELETE・最後の 1 件削除（対象シフト 0 件）・再実行の冪等性、`CalendarSyncResult` と `lastSyncSummary` の追加／更新／削除／スキップ件数。
 - `desktop`: `GoogleOAuthClientTest` — PKCE 生成・S256、認証 URL パラメータ、コード交換・リフレッシュ、`invalid_grant`、ループバック受信（成功・state 不一致拒否・access_denied・タイムアウト）、ループバック経由の authorize 一連の流れ。
-- `desktop`: `GoogleCalendarApiClientTest` — ページネーションと予定解析、カレンダー ID エンコード、POST 本文、空説明の省略、401/403/500 の例外、更新・削除メソッドを持たないこと。
+- `desktop`: `GoogleCalendarApiClientTest` — ページネーションと予定解析、カレンダー ID エンコード、POST 本文と `extendedProperties.private.osb="1"`、空説明の省略、`extendedProperties.private` の読み取り、PATCH が `start` / `end` / `extendedProperties.private` のみを送ること、DELETE と 204／404／410 の扱い・500 の例外、401/403/500 の例外。
 - `desktop`: `DesktopAppUiTest` — 「Google カレンダー連携」セクションの表示、既定オフ、有効化・クライアント設定保存・未認証エラー表示・起動時自動反映・定期間隔選択・無効化の永続化。
 
 ### 12.10 未実装・残課題
 
-- 既存予定の更新・削除（シフト変更への追従）、参加者・リマインダー・通知の指定、複数カレンダーへの振り分け。
+- 参加者・リマインダー・通知の指定、複数カレンダーへの振り分け、予定のタイトル・場所・説明の変更追従（v0.2.3 の PATCH は開始・終了時刻のみ）。
 - トークンの OS 資格情報ストア（Windows Credential Manager 等）保存。現状はユーザープロファイル配下のファイル保存（POSIX は owner-only）。
 - リフレッシュトークンの失効・同意画面の本番公開（Google の審査）は運用側で対応する。
 - GUI からの実 OAuth／実カレンダーでの結合確認は手動テスト（Google アカウントの認可が必要）。自動テストはモック／ローカル HTTP サーバーで検証している。

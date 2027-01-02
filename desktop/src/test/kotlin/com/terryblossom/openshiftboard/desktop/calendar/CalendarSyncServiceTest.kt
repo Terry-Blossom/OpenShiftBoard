@@ -3,6 +3,7 @@ package com.terryblossom.openshiftboard.desktop.calendar
 import com.terryblossom.openshiftboard.data.Palette
 import com.terryblossom.openshiftboard.desktop.data.DesktopRepository
 import com.terryblossom.openshiftboard.domain.CalendarEventDraft
+import com.terryblossom.openshiftboard.domain.CalendarEventUpdate
 import com.terryblossom.openshiftboard.domain.ExistingCalendarEvent
 import com.terryblossom.openshiftboard.model.ShiftRecord
 import com.terryblossom.openshiftboard.model.WorkplaceRecord
@@ -42,14 +43,24 @@ class CalendarSyncServiceTest {
     private class FakeCalendarApiClient : CalendarApiClient {
         var listCalls = 0
         var createCalls = 0
+        var updateCalls = 0
+        var deleteCalls = 0
         val listTokens = ArrayList<String>()
         val createTokens = ArrayList<String>()
+        val updateTokens = ArrayList<String>()
+        val deleteTokens = ArrayList<String>()
         val listRanges = ArrayList<Pair<Instant?, Instant?>>()
         val created = ArrayList<CalendarEventDraft>()
+        val updated = ArrayList<CalendarEventUpdate>()
+        val deletedEventIds = ArrayList<String>()
         val existing = ArrayList<ExistingCalendarEvent>()
         var listError: Exception? = null
         var createError: Exception? = null
         var createFailOnCall: Int? = null
+        var updateError: Exception? = null
+        var updateFailOnCall: Int? = null
+        var deleteError: Exception? = null
+        var deleteFailOnCall: Int? = null
 
         override fun listEvents(
             calendarId: String,
@@ -81,9 +92,45 @@ class CalendarSyncServiceTest {
                     summary = draft.summary,
                     startInstant = OffsetDateTime.parse(draft.startDateTime).toInstant(),
                     endInstant = OffsetDateTime.parse(draft.endDateTime).toInstant(),
+                    privateProperties = draft.privateProperties,
                 ),
             )
             return id
+        }
+
+        override fun updateEvent(
+            calendarId: String,
+            accessToken: String,
+            update: CalendarEventUpdate,
+        ) {
+            updateCalls++
+            updateTokens.add(accessToken)
+            val error = updateError
+            if (error != null && (updateFailOnCall == null || updateFailOnCall == updateCalls)) throw error
+            updated.add(update)
+            // サーバー側で時刻が書き換わった状態を再現する（タイトル・場所・説明は変えない）。
+            val index = existing.indexOfFirst { it.id == update.eventId }
+            if (index >= 0) {
+                val old = existing[index]
+                existing[index] = old.copy(
+                    startInstant = OffsetDateTime.parse(update.startDateTime).toInstant(),
+                    endInstant = OffsetDateTime.parse(update.endDateTime).toInstant(),
+                    privateProperties = update.privateProperties,
+                )
+            }
+        }
+
+        override fun deleteEvent(
+            calendarId: String,
+            accessToken: String,
+            eventId: String,
+        ) {
+            deleteCalls++
+            deleteTokens.add(accessToken)
+            val error = deleteError
+            if (error != null && (deleteFailOnCall == null || deleteFailOnCall == deleteCalls)) throw error
+            deletedEventIds.add(eventId)
+            existing.removeAll { it.id == eventId }
         }
     }
 
@@ -260,20 +307,23 @@ class CalendarSyncServiceTest {
         assertTrue(created.all { it.timeZone == "Asia/Tokyo" })
 
         val range = env.api.listRanges.single()
-        assertEquals(Instant.parse("2027-01-08T15:00:00Z"), range.first)
-        assertEquals(Instant.parse("2027-01-12T15:00:00Z"), range.second)
+        // fromDate = 2027-01-09（NOW の Asia/Tokyo 日付）
+        // timeMin = fromDate - 1 日 00:00 +09:00 = 2027-01-07T15:00:00Z
+        assertEquals(Instant.parse("2027-01-07T15:00:00Z"), range.first)
+        // timeMax = max(fromDate + 400 日, 最終シフト日 2027-01-11 + 2 日) = 2028-02-13 00:00 +09:00 = 2028-02-12T15:00:00Z
+        assertEquals(Instant.parse("2028-02-12T15:00:00Z"), range.second)
 
         val state = env.service.state.value
         assertEquals(CalendarSyncStatus.CONNECTED, state.status)
         assertFalse(state.isSyncing)
         assertTrue(state.hasTokens)
         assertEquals(NOW_MS, state.lastSyncedAtEpochMs)
-        assertEquals("追加 3 件 / スキップ 0 件", state.lastSummary)
+        assertEquals("追加 3 件 / 更新 0 件 / 削除 0 件 / スキップ 0 件", state.lastSummary)
         assertNull(state.lastError)
 
         val saved = env.store.loadSettings()
         assertEquals(NOW_MS, saved.lastSyncedAtEpochMs)
-        assertEquals("追加 3 件 / スキップ 0 件", saved.lastSyncSummary)
+        assertEquals("追加 3 件 / 更新 0 件 / 削除 0 件 / スキップ 0 件", saved.lastSyncSummary)
         assertNull(saved.lastError)
         assertTrue(saved.enabled)
     }
@@ -294,8 +344,12 @@ class CalendarSyncServiceTest {
         assertEquals(3, env.api.createCalls)
         assertEquals(3, env.api.created.size)
         assertEquals(2, env.api.listCalls)
-        assertEquals("追加 0 件 / スキップ 3 件", env.service.state.value.lastSummary)
-        assertEquals("追加 0 件 / スキップ 3 件", env.store.loadSettings().lastSyncSummary)
+        assertEquals("追加 0 件 / 更新 0 件 / 削除 0 件 / スキップ 3 件", env.service.state.value.lastSummary)
+        assertEquals("追加 0 件 / 更新 0 件 / 削除 0 件 / スキップ 3 件", env.store.loadSettings().lastSyncSummary)
+        assertEquals(0, second.updatedCount)
+        assertEquals(0, second.deletedCount)
+        assertEquals(0, env.api.updateCalls)
+        assertEquals(0, env.api.deleteCalls)
     }
 
     @Test
@@ -557,7 +611,7 @@ class CalendarSyncServiceTest {
     }
 
     @Test
-    fun zeroShifts_succeedsWithZeroCountsWithoutApiCalls() {
+    fun zeroShifts_listsEventsWithDeletionRangeButChangesNothing() {
         val env = newEnv()
         env.saveTokens()
         env.enable()
@@ -565,18 +619,27 @@ class CalendarSyncServiceTest {
         val result = runBlocking { env.service.syncNow() }
         assertEquals(null, result.error)
         assertEquals(0, result.addedCount)
+        assertEquals(0, result.updatedCount)
+        assertEquals(0, result.deletedCount)
         assertEquals(0, result.skippedCount)
-        assertEquals(0, env.api.listCalls)
+        // 対象シフトが 0 件でも、残った管理対象予定を削除できるよう一覧を取得する。
+        assertEquals(1, env.api.listCalls)
         assertEquals(0, env.api.createCalls)
+        assertEquals(0, env.api.updateCalls)
+        assertEquals(0, env.api.deleteCalls)
         assertTrue(env.transport.requests.isEmpty())
+        val range = env.api.listRanges.single()
+        // fromDate = 2027-01-09: timeMin = 2027-01-08 00:00 +09:00, timeMax = fromDate + 400 日 00:00 +09:00
+        assertEquals(Instant.parse("2027-01-07T15:00:00Z"), range.first)
+        assertEquals(Instant.parse("2028-02-12T15:00:00Z"), range.second)
         val state = env.service.state.value
         assertEquals(CalendarSyncStatus.CONNECTED, state.status)
         assertEquals(NOW_MS, state.lastSyncedAtEpochMs)
-        assertEquals("追加 0 件 / スキップ 0 件", state.lastSummary)
+        assertEquals("追加 0 件 / 更新 0 件 / 削除 0 件 / スキップ 0 件", state.lastSummary)
     }
 
     @Test
-    fun shiftsOfDeletedWorkplace_areNotPostedAndCountAsZeroShifts() {
+    fun shiftsOfDeletedWorkplace_areNotPostedAndNothingIsDeleted() {
         val env = newEnv()
         val cafe = env.addWorkplace("カフェ")
         env.addShift(cafe, jan10, 9 * 60, 17 * 60, "早番")
@@ -587,9 +650,14 @@ class CalendarSyncServiceTest {
         val result = runBlocking { env.service.syncNow() }
         assertEquals(null, result.error)
         assertEquals(0, result.addedCount)
+        assertEquals(0, result.updatedCount)
+        assertEquals(0, result.deletedCount)
         assertEquals(0, result.skippedCount)
-        assertEquals(0, env.api.listCalls)
+        // 職場が削除済みなら、その職場名の既存予定は管理対象外なので削除もしない。
+        assertEquals(1, env.api.listCalls)
         assertEquals(0, env.api.createCalls)
+        assertEquals(0, env.api.updateCalls)
+        assertEquals(0, env.api.deleteCalls)
     }
 
     @Test
@@ -777,9 +845,10 @@ class CalendarSyncServiceTest {
         assertEquals(0, result.skippedCount)
         assertEquals(listOf("今日", "明日"), env.api.created.map { it.description })
         val range = env.api.listRanges.single()
-        // 対象が 2027-01-09 .. 2027-01-10 -> timeMin = 2027-01-08 00:00 +09:00, timeMax = 2027-01-12 00:00 +09:00
+        // fromDate = 2027-01-09 -> timeMin = 2027-01-08 00:00 +09:00
         assertEquals(Instant.parse("2027-01-07T15:00:00Z"), range.first)
-        assertEquals(Instant.parse("2027-01-11T15:00:00Z"), range.second)
+        // timeMax = max(fromDate + 400 日, 最終シフト日 2027-01-10 + 2 日) = 2028-02-13 00:00 +09:00
+        assertEquals(Instant.parse("2028-02-12T15:00:00Z"), range.second)
     }
 
     @Test
@@ -798,6 +867,191 @@ class CalendarSyncServiceTest {
         assertEquals(3, result.addedCount)
         assertEquals(0, result.skippedCount)
         assertEquals(listOf("昨日", "今日", "明日"), env.api.created.map { it.description })
+    }
+
+    // ---- v0.2.3: 更新（PATCH）・削除（DELETE） ----
+
+    @Test
+    fun shiftTimeChanged_updatesExistingEventThroughPatch() {
+        val env = newEnv()
+        val cafe = env.addWorkplace("カフェ")
+        val shiftId = env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "早番")
+        env.saveTokens()
+        env.enable()
+        val first = runBlocking { env.service.syncNow() }
+        assertEquals(1, first.addedCount)
+        assertEquals(1, env.api.createCalls)
+        assertEquals("evt-1", env.api.existing.single().id)
+
+        val original = env.repository.data.value.shifts.single { it.id == shiftId }
+        env.repository.updateShift(original.copy(startMinute = 10 * 60, endMinute = 17 * 60))
+
+        val result = runBlocking { env.service.syncNow() }
+        assertNull(result.error)
+        assertEquals(0, result.addedCount)
+        assertEquals(1, result.updatedCount)
+        assertEquals(0, result.deletedCount)
+        assertEquals(0, result.skippedCount)
+        assertEquals(2, env.api.listCalls)
+        assertEquals(1, env.api.createCalls)
+        assertEquals(1, env.api.updateCalls)
+        assertEquals(0, env.api.deleteCalls)
+        assertEquals(listOf("access-1"), env.api.updateTokens)
+
+        val update = env.api.updated.single()
+        assertEquals("evt-1", update.eventId)
+        assertEquals("2027-01-10T10:00:00+09:00", update.startDateTime)
+        assertEquals("2027-01-10T17:00:00+09:00", update.endDateTime)
+        assertEquals("Asia/Tokyo", update.timeZone)
+        assertEquals(mapOf("osb" to "1"), update.privateProperties)
+
+        // 既存予定のタイトルはそのまま（時刻だけ更新される）。
+        val stored = env.api.existing.single()
+        assertEquals("evt-1", stored.id)
+        assertEquals("カフェ", stored.summary)
+        assertEquals(Instant.parse("2027-01-10T01:00:00Z"), stored.startInstant)
+        assertEquals(Instant.parse("2027-01-10T08:00:00Z"), stored.endInstant)
+        assertEquals(mapOf("osb" to "1"), stored.privateProperties)
+
+        val expected = "追加 0 件 / 更新 1 件 / 削除 0 件 / スキップ 0 件"
+        assertEquals(expected, env.service.state.value.lastSummary)
+        assertEquals(expected, env.store.loadSettings().lastSyncSummary)
+        assertNull(env.service.state.value.lastError)
+        assertEquals(CalendarSyncStatus.CONNECTED, env.service.state.value.status)
+
+        // 更新後の再実行は完全一致としてスキップされ、二重更新しない。
+        val third = runBlocking { env.service.syncNow() }
+        assertNull(third.error)
+        assertEquals(0, third.addedCount)
+        assertEquals(0, third.updatedCount)
+        assertEquals(0, third.deletedCount)
+        assertEquals(1, third.skippedCount)
+        assertEquals(1, env.api.updateCalls)
+        assertEquals("追加 0 件 / 更新 0 件 / 削除 0 件 / スキップ 1 件", env.service.state.value.lastSummary)
+    }
+
+    @Test
+    fun deletedShift_deletesCorrespondingEventAndKeepsOthers() {
+        val env = newEnv()
+        val cafe = env.addWorkplace("カフェ")
+        val firstShiftId = env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "早番")
+        env.addShift(cafe, jan11, 10 * 60, 15 * 60, notes = "ランチ")
+        env.saveTokens()
+        env.enable()
+        val first = runBlocking { env.service.syncNow() }
+        assertEquals(2, first.addedCount)
+        assertEquals(listOf("evt-1", "evt-2"), env.api.existing.map { it.id })
+
+        env.repository.deleteShift(firstShiftId)
+        val result = runBlocking { env.service.syncNow() }
+        assertNull(result.error)
+        assertEquals(0, result.addedCount)
+        assertEquals(0, result.updatedCount)
+        assertEquals(1, result.deletedCount)
+        assertEquals(1, result.skippedCount)
+        assertEquals(2, env.api.listCalls)
+        assertEquals(0, env.api.updateCalls)
+        assertEquals(1, env.api.deleteCalls)
+        assertEquals(2, env.api.createCalls)
+        assertEquals(listOf("evt-1"), env.api.deletedEventIds)
+        assertEquals(listOf("access-1"), env.api.deleteTokens)
+        assertEquals(listOf("evt-2"), env.api.existing.map { it.id })
+
+        val expected = "追加 0 件 / 更新 0 件 / 削除 1 件 / スキップ 1 件"
+        assertEquals(expected, env.service.state.value.lastSummary)
+        assertEquals(expected, env.store.loadSettings().lastSyncSummary)
+    }
+
+    @Test
+    fun deletingLastShift_deletesItsEventEvenWithZeroTargetShifts() {
+        val env = newEnv()
+        val cafe = env.addWorkplace("カフェ")
+        val shiftId = env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "早番")
+        env.saveTokens()
+        env.enable()
+        val first = runBlocking { env.service.syncNow() }
+        assertEquals(1, first.addedCount)
+        assertEquals(1, env.api.existing.size)
+
+        env.repository.deleteShift(shiftId)
+        val result = runBlocking { env.service.syncNow() }
+        assertNull(result.error)
+        assertEquals(0, result.addedCount)
+        assertEquals(0, result.updatedCount)
+        assertEquals(1, result.deletedCount)
+        assertEquals(0, result.skippedCount)
+        assertEquals(2, env.api.listCalls)
+        // 初回同期の 1 回だけで、2 回目は追加しない。
+        assertEquals(1, env.api.createCalls)
+        assertEquals(0, env.api.updateCalls)
+        assertEquals(1, env.api.deleteCalls)
+        assertEquals(listOf("evt-1"), env.api.deletedEventIds)
+        assertEquals(listOf("access-1"), env.api.deleteTokens)
+        assertTrue(env.api.existing.isEmpty())
+
+        val range = env.api.listRanges.last()
+        // 対象シフトが 0 件でも fromDate 基準の範囲で一覧を取得する。
+        assertEquals(Instant.parse("2027-01-07T15:00:00Z"), range.first)
+        assertEquals(Instant.parse("2028-02-12T15:00:00Z"), range.second)
+
+        val expected = "追加 0 件 / 更新 0 件 / 削除 1 件 / スキップ 0 件"
+        assertEquals(expected, env.service.state.value.lastSummary)
+        assertEquals(expected, env.store.loadSettings().lastSyncSummary)
+        assertNull(env.service.state.value.lastError)
+        assertEquals(CalendarSyncStatus.CONNECTED, env.service.state.value.status)
+
+        // 削除済みの予定は次の一覧に現れないので、再実行しても二重削除しない。
+        val again = runBlocking { env.service.syncNow() }
+        assertNull(again.error)
+        assertEquals(0, again.addedCount)
+        assertEquals(0, again.updatedCount)
+        assertEquals(0, again.deletedCount)
+        assertEquals(0, again.skippedCount)
+        assertEquals(1, env.api.deleteCalls)
+        assertEquals("追加 0 件 / 更新 0 件 / 削除 0 件 / スキップ 0 件", env.service.state.value.lastSummary)
+    }
+
+    @Test
+    fun oneSync_reportsAddedUpdatedDeletedAndSkippedInResultAndSummary() {
+        val env = newEnv()
+        val cafe = env.addWorkplace("カフェ")
+        env.addShift(cafe, jan10, 9 * 60, 17 * 60, notes = "維持")
+        val changeShiftId = env.addShift(cafe, jan11, 9 * 60, 17 * 60, notes = "変更")
+        val deleteShiftId = env.addShift(cafe, LocalDate.of(2027, 1, 12), 9 * 60, 17 * 60, notes = "削除")
+        env.saveTokens()
+        env.enable()
+        val first = runBlocking { env.service.syncNow() }
+        assertEquals(3, first.addedCount)
+        assertEquals(0, first.updatedCount)
+        assertEquals(0, first.deletedCount)
+        assertEquals(listOf("evt-1", "evt-2", "evt-3"), env.api.existing.map { it.id })
+
+        val changeShift = env.repository.data.value.shifts.single { it.id == changeShiftId }
+        env.repository.updateShift(changeShift.copy(startMinute = 10 * 60))
+        env.repository.deleteShift(deleteShiftId)
+        env.addShift(cafe, LocalDate.of(2027, 1, 13), 18 * 60, 22 * 60, notes = "新規")
+
+        val result = runBlocking { env.service.syncNow() }
+        assertNull(result.error)
+        assertEquals(1, result.addedCount)
+        assertEquals(1, result.updatedCount)
+        assertEquals(1, result.deletedCount)
+        assertEquals(1, result.skippedCount)
+        assertEquals(NOW_MS, result.syncedAtEpochMs)
+        assertTrue(result.isSuccess)
+
+        assertEquals("新規", env.api.created.last().description)
+        assertEquals("2027-01-13T18:00:00+09:00", env.api.created.last().startDateTime)
+        assertEquals("evt-2", env.api.updated.single().eventId)
+        assertEquals("2027-01-11T10:00:00+09:00", env.api.updated.single().startDateTime)
+        assertEquals(listOf("evt-3"), env.api.deletedEventIds)
+        assertEquals(2, env.api.listCalls)
+        assertEquals(listOf("evt-1", "evt-2", "evt-4"), env.api.existing.map { it.id })
+
+        val expected = "追加 1 件 / 更新 1 件 / 削除 1 件 / スキップ 1 件"
+        assertEquals(expected, env.service.state.value.lastSummary)
+        assertEquals(expected, env.store.loadSettings().lastSyncSummary)
+        assertNull(env.service.state.value.lastError)
     }
 
     private companion object {

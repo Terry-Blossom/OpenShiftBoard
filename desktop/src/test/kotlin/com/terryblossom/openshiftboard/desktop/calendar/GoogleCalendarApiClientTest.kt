@@ -2,6 +2,7 @@ package com.terryblossom.openshiftboard.desktop.calendar
 
 import com.sun.net.httpserver.HttpServer
 import com.terryblossom.openshiftboard.domain.CalendarEventDraft
+import com.terryblossom.openshiftboard.domain.CalendarEventUpdate
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.contentOrNull
@@ -81,13 +82,9 @@ class GoogleCalendarApiClientTest {
     }
 
     @Test
-    fun interface_hasOnlyListAndCreate_noUpdateOrDelete() {
+    fun interface_hasListCreateUpdateAndDelete() {
         val names = CalendarApiClient::class.java.declaredMethods.map { it.name }.toSet()
-        assertEquals(setOf("listEvents", "createEvent"), names)
-        val implementationNames = HttpGoogleCalendarApiClient::class.java.declaredMethods
-            .map { it.name.lowercase() }
-            .toSet()
-        assertFalse(implementationNames.any { name -> name.contains("update") || name.contains("patch") || name.contains("delete") })
+        assertEquals(setOf("listEvents", "createEvent", "updateEvent", "deleteEvent"), names)
     }
 
     @Test
@@ -96,6 +93,7 @@ class GoogleCalendarApiClientTest {
             {
               "items": [
                 {"id":"e1","status":"confirmed","summary":"カフェ",
+                 "extendedProperties":{"private":{"osb":"1","source":"openShiftBoard"}},
                  "start":{"dateTime":"2027-01-10T09:00:00+09:00"},
                  "end":{"dateTime":"2027-01-10T17:00:00+09:00"}},
                 {"id":"e2","status":"confirmed","summary":"終日イベント",
@@ -134,16 +132,23 @@ class GoogleCalendarApiClientTest {
             assertFalse(timed.isCancelled)
             assertEquals(Instant.parse("2027-01-10T00:00:00Z"), timed.startInstant)
             assertEquals(Instant.parse("2027-01-10T08:00:00Z"), timed.endInstant)
+            assertEquals(mapOf("osb" to "1", "source" to "openShiftBoard"), timed.privateProperties)
+            assertTrue(timed.isOsbManaged)
 
             val allDay = events[1]
             assertTrue(allDay.isAllDay)
             assertFalse(allDay.isCancelled)
+            assertTrue(allDay.privateProperties.isEmpty())
+            assertFalse(allDay.isOsbManaged)
 
             val cancelled = events[2]
             assertTrue(cancelled.isCancelled)
+            assertTrue(cancelled.privateProperties.isEmpty())
 
             val utcEvent = events[3]
             assertEquals(Instant.parse("2027-01-10T00:00:00Z"), utcEvent.startInstant)
+            assertTrue(utcEvent.privateProperties.isEmpty())
+            assertFalse(utcEvent.isOsbManaged)
 
             assertEquals(2, server.requests.size)
             val first = server.requests[0]
@@ -210,6 +215,143 @@ class GoogleCalendarApiClientTest {
             val end = body["end"]?.jsonObject
             assertEquals("2027-01-11T05:00:00+09:00", end!!["dateTime"]?.jsonPrimitive?.contentOrNull)
             assertEquals("Asia/Tokyo", end["timeZone"]?.jsonPrimitive?.contentOrNull)
+            val privateProperties = body["extendedProperties"]?.jsonObject?.get("private")?.jsonObject
+            assertNotNull(privateProperties)
+            assertEquals("1", privateProperties!!["osb"]?.jsonPrimitive?.contentOrNull)
+            assertEquals(setOf("osb"), privateProperties.keys)
+        }
+    }
+
+    @Test
+    fun createEvent_serializesCustomPrivateProperties() {
+        FakeServer { FakeResponse(200, """{"id":"evt-custom"}""") }.use { server ->
+            val client = HttpGoogleCalendarApiClient(baseUrl = server.baseUrl)
+            client.createEvent(
+                calendarId = "primary",
+                accessToken = "token",
+                draft = CalendarEventDraft(
+                    summary = "カフェ",
+                    location = "カフェ",
+                    description = "",
+                    startDateTime = "2027-01-10T09:00:00+09:00",
+                    endDateTime = "2027-01-10T17:00:00+09:00",
+                    privateProperties = mapOf("osb" to "1", "shiftId" to "42"),
+                ),
+            )
+            val body = Json.parseToJsonElement(server.requests.single().body).jsonObject
+            val privateProperties = body["extendedProperties"]?.jsonObject?.get("private")?.jsonObject
+            assertNotNull(privateProperties)
+            assertEquals("1", privateProperties!!["osb"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("42", privateProperties["shiftId"]?.jsonPrimitive?.contentOrNull)
+        }
+    }
+
+    @Test
+    fun updateEvent_sendsPatchWithOnlyStartEndAndPrivateMarker() {
+        FakeServer { FakeResponse(200, """{"id":"evt-123","status":"confirmed"}""") }.use { server ->
+            val client = HttpGoogleCalendarApiClient(baseUrl = server.baseUrl)
+            val update = CalendarEventUpdate(
+                eventId = "evt-123",
+                startDateTime = "2027-01-10T10:00:00+09:00",
+                endDateTime = "2027-01-10T18:00:00+09:00",
+                timeZone = "Asia/Tokyo",
+                privateProperties = mapOf("osb" to "1"),
+            )
+            client.updateEvent("primary", "token-3", update)
+
+            val request = server.requests.single()
+            assertEquals("PATCH", request.method)
+            assertEquals("/calendar/v3/calendars/primary/events/evt-123", request.rawPath)
+            assertEquals("Bearer token-3", request.authorization)
+            assertTrue(request.contentType!!.startsWith("application/json"))
+
+            val body = Json.parseToJsonElement(request.body).jsonObject
+            // 送るのは start / end / extendedProperties.private だけ。タイトル・場所・説明は送らない。
+            assertEquals(setOf("start", "end", "extendedProperties"), body.keys)
+            assertFalse(body.containsKey("summary"))
+            assertFalse(body.containsKey("location"))
+            assertFalse(body.containsKey("description"))
+            val start = body["start"]?.jsonObject
+            assertNotNull(start)
+            assertEquals("2027-01-10T10:00:00+09:00", start!!["dateTime"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("Asia/Tokyo", start["timeZone"]?.jsonPrimitive?.contentOrNull)
+            val end = body["end"]?.jsonObject
+            assertNotNull(end)
+            assertEquals("2027-01-10T18:00:00+09:00", end!!["dateTime"]?.jsonPrimitive?.contentOrNull)
+            assertEquals("Asia/Tokyo", end["timeZone"]?.jsonPrimitive?.contentOrNull)
+            val privateProperties = body["extendedProperties"]?.jsonObject?.get("private")?.jsonObject
+            assertEquals(setOf("osb"), privateProperties!!.keys)
+            assertEquals("1", privateProperties["osb"]?.jsonPrimitive?.contentOrNull)
+        }
+    }
+
+    @Test
+    fun updateEvent_401ThrowsAuthException() {
+        FakeServer {
+            FakeResponse(401, """{"error":{"code":401,"message":"Invalid Credentials","errors":[{"reason":"authError"}]}}""")
+        }.use { server ->
+            val client = HttpGoogleCalendarApiClient(baseUrl = server.baseUrl)
+            try {
+                client.updateEvent(
+                    "primary",
+                    "expired-token",
+                    CalendarEventUpdate(
+                        eventId = "evt-1",
+                        startDateTime = "2027-01-10T10:00:00+09:00",
+                        endDateTime = "2027-01-10T18:00:00+09:00",
+                    ),
+                )
+                fail("401 は CalendarApiAuthException になるべき")
+            } catch (error: CalendarApiAuthException) {
+                assertEquals(401, error.statusCode)
+                assertTrue(error.message!!.contains("再認証"))
+            }
+        }
+    }
+
+    @Test
+    fun deleteEvent_sendsDeleteRequestAndAccepts204() {
+        FakeServer { FakeResponse(204, "") }.use { server ->
+            val client = HttpGoogleCalendarApiClient(baseUrl = server.baseUrl)
+            client.deleteEvent("primary", "token-4", "evt-123")
+
+            val request = server.requests.single()
+            assertEquals("DELETE", request.method)
+            assertEquals("/calendar/v3/calendars/primary/events/evt-123", request.rawPath)
+            assertEquals("Bearer token-4", request.authorization)
+            assertEquals("", request.body)
+        }
+    }
+
+    @Test
+    fun deleteEvent_404And410AreTreatedAsAlreadyDeleted() {
+        for (status in listOf(404, 410)) {
+            FakeServer {
+                FakeResponse(status, """{"error":{"code":$status,"message":"Resource has been deleted"}}""")
+            }.use { server ->
+                val client = HttpGoogleCalendarApiClient(baseUrl = server.baseUrl)
+                // 例外を投げずに戻ること
+                client.deleteEvent("primary", "token-4", "evt-gone-$status")
+                val request = server.requests.single()
+                assertEquals("DELETE", request.method)
+                assertTrue(request.rawPath.endsWith("/events/evt-gone-$status"))
+            }
+        }
+    }
+
+    @Test
+    fun deleteEvent_otherErrorThrowsCalendarApiException() {
+        FakeServer {
+            FakeResponse(500, """{"error":{"code":500,"message":"Backend Error"}}""")
+        }.use { server ->
+            val client = HttpGoogleCalendarApiClient(baseUrl = server.baseUrl)
+            try {
+                client.deleteEvent("primary", "token-4", "evt-123")
+                fail("HTTP 500 は CalendarApiException になるべき")
+            } catch (error: CalendarApiException) {
+                assertEquals(500, error.statusCode)
+                assertTrue(error.message!!.contains("Backend Error"))
+            }
         }
     }
 
