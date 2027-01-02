@@ -63,9 +63,16 @@ object CalendarSyncPlanner {
         shifts: List<ShiftLike>,
         workplaces: List<WorkplaceLike>,
         existingEvents: List<ExistingCalendarEvent>,
+        fromDate: LocalDate? = null,
     ): CalendarSyncPlan {
+        val targetShifts = if (fromDate == null) {
+            shifts
+        } else {
+            val minEpochDay = fromDate.toEpochDay()
+            shifts.filter { it.dateEpochDay >= minEpochDay }
+        }
         val workplacesById = workplaces.associateBy { it.id }
-        val entries = buildDraftEntries(shifts, workplaces)
+        val entries = buildDraftEntries(targetShifts, workplaces)
 
         val seenKeys = HashSet<MatchKey>()
         for (event in existingEvents) {
@@ -89,7 +96,7 @@ object CalendarSyncPlanner {
             }
         }
 
-        val targetDays = shifts
+        val targetDays = targetShifts
             .filter { workplacesById.containsKey(it.workplaceId) }
             .map { it.dateEpochDay }
         val timeMin: Instant?

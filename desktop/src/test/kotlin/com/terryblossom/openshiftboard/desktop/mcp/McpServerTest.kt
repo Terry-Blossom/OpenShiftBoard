@@ -121,7 +121,7 @@ class McpServerTest {
         assertTrue(result["capabilities"]!!.jsonObject.containsKey("tools"))
         val serverInfo = result["serverInfo"]!!.jsonObject
         assertEquals("OpenShiftBoard", serverInfo["name"]!!.jsonPrimitive.content)
-        assertEquals("0.2.1", serverInfo["version"]!!.jsonPrimitive.content)
+        assertEquals("0.2.2", serverInfo["version"]!!.jsonPrimitive.content)
         assertTrue(result["instructions"]!!.jsonPrimitive.content.isNotBlank())
 
         val fallback = Json.parseToJsonElement(

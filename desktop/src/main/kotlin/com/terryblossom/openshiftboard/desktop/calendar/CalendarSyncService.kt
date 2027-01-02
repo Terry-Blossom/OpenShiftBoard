@@ -20,6 +20,8 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.awt.Desktop
 import java.net.URI
+import java.time.Instant
+import java.time.ZoneId
 
 /** 設定不備など、利用者向けメッセージを持つ同期エラー。 */
 class CalendarSyncException(message: String) : Exception(message)
@@ -208,13 +210,18 @@ class CalendarSyncService(
     private suspend fun performSync(current: CalendarSyncSettings): CalendarSyncResult {
         // 別プロセス（MCP サーバー）が追加・変更したシフトも反映できるよう、ディスクの最新内容を取り込んでから読む。
         val data = repository.syncFromDisk()
-        val probe = CalendarSyncPlanner.plan(data.shifts, data.workplaces, emptyList())
+        val fromDate = if (current.includePastShifts) {
+            null
+        } else {
+            Instant.ofEpochMilli(clock()).atZone(ZoneId.of(CalendarSyncPlanner.TIME_ZONE_ID)).toLocalDate()
+        }
+        val probe = CalendarSyncPlanner.plan(data.shifts, data.workplaces, emptyList(), fromDate = fromDate)
         var added = 0
         var skipped = 0
         if (probe.toCreate.isNotEmpty()) {
             val accessToken = tokenProvider.validAccessToken(current)
             val existing = apiClient.listEvents(current.calendarId, accessToken, probe.timeMin, probe.timeMax)
-            val plan = CalendarSyncPlanner.plan(data.shifts, data.workplaces, existing)
+            val plan = CalendarSyncPlanner.plan(data.shifts, data.workplaces, existing, fromDate = fromDate)
             skipped = plan.skippedCount
             for (draft in plan.toCreate) {
                 apiClient.createEvent(current.calendarId, accessToken, draft)

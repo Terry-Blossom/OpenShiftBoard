@@ -669,10 +669,36 @@ private fun CalendarSyncSection(
             Spacer(Modifier.height(4.dp))
             Text(
                 text = "全職場のシフトを、職場名のタイトル・場所、シフトのメモを説明にした時刻付き予定（Asia/Tokyo）として追加します。" +
+                    "既定では今日以降（Asia/Tokyo）のシフトのみを対象とします。" +
                     "同じタイトル・開始・終了の予定が既にあればスキップします。既存の予定の変更・削除は行いません。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            Spacer(Modifier.height(8.dp))
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = "過去のシフトも反映する",
+                        style = MaterialTheme.typography.titleSmall,
+                        fontWeight = FontWeight.Bold,
+                    )
+                    Text(
+                        text = "オフのときは今日以降（Asia/Tokyo）のシフトのみ反映します。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+                Spacer(Modifier.width(12.dp))
+                Switch(
+                    checked = settings.includePastShifts,
+                    onCheckedChange = { checked -> apply { it.copy(includePastShifts = checked) } },
+                    enabled = settings.enabled,
+                    modifier = Modifier.testTag("calendar_sync_include_past_switch"),
+                )
+            }
             Spacer(Modifier.height(8.dp))
             Row(
                 modifier = Modifier.fillMaxWidth(),

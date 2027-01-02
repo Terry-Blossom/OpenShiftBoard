@@ -221,4 +221,46 @@ class CalendarSyncPlannerTest {
         assertEquals(3, plan.toCreate.size)
         assertEquals(0, plan.skippedCount)
     }
+
+    @Test
+    fun fromDate_excludesPastShiftsFromDraftsAndTimeRange() {
+        val fromDate = LocalDate.of(2027, 1, 10)
+        val shifts = listOf(
+            shift(id = 1L, date = LocalDate.of(2027, 1, 9), notes = "前日"),
+            shift(id = 2L, date = LocalDate.of(2027, 1, 10), notes = "当日"),
+            shift(id = 3L, date = LocalDate.of(2027, 1, 12), notes = "後日"),
+        )
+        // 既存予定に前日分があっても対象外なので skippedCount には数えない
+        val pastDraft = CalendarSyncPlanner.buildDrafts(listOf(shifts[0]), listOf(workplace)).single()
+        val plan = CalendarSyncPlanner.plan(
+            shifts = shifts,
+            workplaces = listOf(workplace),
+            existingEvents = listOf(existingFrom(pastDraft, "past-evt")),
+            fromDate = fromDate,
+        )
+        assertEquals(listOf("当日", "後日"), plan.toCreate.map { it.description })
+        assertEquals(0, plan.skippedCount)
+        // 2027-01-09 00:00 +09:00 = 2027-01-08T15:00:00Z
+        assertEquals(Instant.parse("2027-01-08T15:00:00Z"), plan.timeMin)
+        // 2027-01-14 00:00 +09:00 = 2027-01-13T15:00:00Z
+        assertEquals(Instant.parse("2027-01-13T15:00:00Z"), plan.timeMax)
+    }
+
+    @Test
+    fun fromDate_allPastShiftsReturnsEmptyPlanWithNullRange() {
+        val shifts = listOf(
+            shift(id = 1L, date = LocalDate.of(2027, 1, 8)),
+            shift(id = 2L, date = LocalDate.of(2027, 1, 9)),
+        )
+        val plan = CalendarSyncPlanner.plan(
+            shifts = shifts,
+            workplaces = listOf(workplace),
+            existingEvents = emptyList(),
+            fromDate = LocalDate.of(2027, 1, 10),
+        )
+        assertTrue(plan.toCreate.isEmpty())
+        assertEquals(0, plan.skippedCount)
+        assertNull(plan.timeMin)
+        assertNull(plan.timeMax)
+    }
 }
